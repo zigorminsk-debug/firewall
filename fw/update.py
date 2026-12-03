@@ -181,6 +181,18 @@ def update() -> dict:
         return {**info, "ok": False, "step": "download"}
     try:
         res = apply_update(path)
+        # source tarballs lack CI-stamped build_info.json — write from release meta
+        binfo = INSTALL_DIR / "fw" / "build_info.json"
+        if not binfo.exists() and info.get("tag"):
+            try:
+                binfo.write_text(json.dumps({
+                    "version": info.get("version", config.APP_VERSION),
+                    "build": info.get("build", 0),
+                    "tag": info["tag"],
+                    "date": info.get("published", ""),
+                }, indent=2) + "\n")
+            except OSError:
+                pass
         return {**info, **res, "step": "done"}
     except Exception as e:  # noqa: BLE001
         return {**info, "ok": False, "step": "apply", "error": str(e)}
