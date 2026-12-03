@@ -1,0 +1,1235 @@
+/* FWGate SPA — vanilla JS */
+"use strict";
+
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const fmtBytes = (b) => {
+  if (b > 1e9) return (b/1e9).toFixed(1) + " ГБ";
+  if (b > 1e6) return (b/1e6).toFixed(1) + " МБ";
+  if (b > 1e3) return (b/1e3).toFixed(1) + " КБ";
+  return b + " Б";
+};
+const fmtTime = (ts) => new Date(ts * 1000).toLocaleString("ru-RU");
+
+let STATE = { page: "dashboard", status: null, settings: null, interfaces: [] };
+
+/* ---------- API ---------- */
+async function api(method, url, body) {
+  const opt = { method, headers: {} };
+  if (body !== undefined) {
+    opt.headers["Content-Type"] = "application/json";
+    opt.body = JSON.stringify(body);
+  }
+  const r = await fetch(url, opt);
+  let data = {};
+  try { data = await r.json(); } catch (_) {}
+  if (r.status === 401 && url !== "/api/login") { showLogin(); throw new Error("unauthorized"); }
+  if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
+  return data;
+}
+
+function toast(msg, cls = "") {
+  const t = document.createElement("div");
+  t.className = "toast " + cls;
+  t.textContent = msg;
+  $("#toasts").appendChild(t);
+  setTimeout(() => t.remove(), 3800);
+}
+
+/* ---------- modal ---------- */
+function openModal(title, html) {
+  $("#modal-title").textContent = title;
+  $("#modal-body").innerHTML = html;
+  $("#modal-back").classList.remove("hidden");
+}
+function closeModal() { $("#modal-back").classList.add("hidden"); }
+$("#modal-back").addEventListener("click", e => { if (e.target.id === "modal-back") closeModal(); });
+
+/* ---------- auth ---------- */
+async function tryLogin(user, pass) {
+  return api("POST", "/api/login", { username: user, password: pass });
+}
+$("#login-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const err = $("#login-error");
+  err.classList.add("hidden");
+  try {
+    await tryLogin($("#login-user").value.trim(), $("#login-pass").value);
+    await boot();
+  } catch (ex) {
+    err.textContent = ex.message;
+    err.classList.remove("hidden");
+  }
+});
+$("#btn-logout").addEventListener("click", async () => {
+  try { await api("POST", "/api/logout"); } catch (_) {}
+  showLogin();
+});
+
+function showLogin() {
+  $("#login-view").classList.remove("hidden");
+  $("#app-view").classList.add("hidden");
+}
+function showApp() {
+  $("#login-view").classList.add("hidden");
+  $("#app-view").classList.remove("hidden");
+}
+
+/* ---------- router ---------- */
+const TITLES = {
+  dashboard: "Дашборд", rules: "Политики фильтрации", traffic: "Трафик / QoS",
+  protection: "Защита · White/Black-листы", vpn: "VPN (WireGuard)",
+  isp: "Интернет-подключение", failover: "Резервирование провайдеров",
+  wlan: "Wi-Fi точки доступа", logs: "Журнал событий",
+  guide: "Руководство по настройке", settings: "Настройки",
+};
+function nav(page) {
+  STATE.page = page;
+  location.hash = page;
+  $$("#nav a").forEach(a => a.classList.toggle("active", a.dataset.page === page));
+  $("#page-title").textContent = TITLES[page] || page;
+  render();
+}
+window.addEventListener("hashchange", () => {
+  const p = location.hash.slice(1);
+  if (TITLES[p] && p !== STATE.page) nav(p);
+});
+
+/* ---------- dirty badge ---------- */
+function setDirty(d) {
+  $("#dirty-badge").classList.toggle("hidden", !d);
+}
+$("#btn-apply").addEventListener("click", async () => {
+  const btn = $("#btn-apply");
+  btn.disabled = true; btn.textContent = "⏳ Применяю…";
+  try {
+    const r = await api("POST", "/api/apply");
+    const msgs = Object.entries(r.results).map(([k, v]) => `${k}: ${v.msg}`).join(" · ");
+    toast(r.ok ? `Применено — ${msgs}` : `Ошибки: ${msgs}`, r.ok ? "ok" : "err");
+    setDirty(false);
+    render();
+  } catch (e) { toast(e.message, "err"); }
+  finally { btn.disabled = false; btn.textContent = "✅ Применить"; }
+});
+
+/* ---------- pages ---------- */
+async function render() {
+  const page = STATE.page;
+  const c = $("#content");
+  try {
+    if (page === "dashboard") return await renderDashboard(c);
+    if (page === "rules") return await renderRules(c);
+    if (page === "traffic") return await renderTraffic(c);
+    if (page === "protection") return await renderProtection(c);
+    if (page === "vpn") return await renderVpn(c);
+    if (page === "isp") return await renderIsp(c);
+    if (page === "failover") return await renderFailover(c);
+    if (page === "wlan") return await renderWlan(c);
+    if (page === "logs") return await renderLogs(c);
+    if (page === "guide") return await renderGuide(c);
+    if (page === "settings") return await renderSettings(c);
+  } catch (e) {
+    if (e.message !== "unauthorized") c.innerHTML = `<div class="card"><div class="empty">Ошибка: ${esc(e.message)}</div></div>`;
+  }
+}
+
+/* ===== dashboard ===== */
+async function renderDashboard(c) {
+  const st = await api("GET", "/api/status");
+  STATE.status = st;
+  setDirty(st.dirty);
+  $("#brand-ver").textContent = "v" + (st.version || "");
+  $("#sb-mode").textContent = `nft:${st.nft_mode} · ${st.uptime.text}`;
+  const ifaces = st.interfaces.map(i => {
+    const hot = i.rx_kbps > 50000 || i.tx_kbps > 50000;
+    return `<tr>
+      <td><b>${esc(i.name)}</b> <span class="badge ${i.state === "up" ? "ok" : "muted"}">${esc(i.state)}</span></td>
+      <td class="right mono">${i.rx_kbps.toLocaleString()} <span class="muted">кбит/с ↓</span></td>
+      <td class="right mono">${i.tx_kbps.toLocaleString()} <span class="muted">кбит/с ↑</span></td>
+      <td class="right mono muted">${fmtBytes(i.rx_bytes)} / ${fmtBytes(i.tx_bytes)}</td>
+      <td>${sparkline(i.spark_rx, i.spark_tx)}</td>
+    </tr>`;
+  }).join("");
+  const wgPeers = (st.wg.peers || []).length;
+  const activeBans = st.protect.active_bans;
+  const ispUp = st.isp.state === "up";
+  c.innerHTML = `
+  <div class="grid c4" style="margin-bottom:16px">
+    <div class="card"><h3>CPU</h3><div class="stat-val">${st.cpu_percent}%</div>
+      <div class="bar"><i class="${st.cpu_percent > 85 ? "hot" : ""}" style="width:${st.cpu_percent}%"></i></div>
+      <div class="stat-sub">load ${st.load.join(" · ")}</div></div>
+    <div class="card"><h3>Память</h3><div class="stat-val">${st.memory.percent}%</div>
+      <div class="bar"><i class="${st.memory.percent > 85 ? "hot" : ""}" style="width:${st.memory.percent}%"></i></div>
+      <div class="stat-sub">${st.memory.used_mb} / ${st.memory.total_mb} МБ</div></div>
+    <div class="card"><h3>Аптайм</h3><div class="stat-val">${esc(st.uptime.text)}</div>
+      <div class="stat-sub">${esc(st.hostname)} · ${esc(st.kernel)}</div></div>
+    <div class="card"><h3>Состояние</h3>
+      <div style="display:flex;flex-direction:column;gap:6px;margin-top:4px">
+        <span class="badge ${ispUp ? "ok" : "err"}">🌐 Интернет: ${ispUp ? "online" : "offline"}</span>
+        <span class="badge ${wgPeers ? "ok" : "muted"}">🔐 VPN-пиров: ${wgPeers}</span>
+        <span class="badge ${activeBans ? "err" : "ok"}">🚧 Банов: ${activeBans}</span>
+      </div></div>
+  </div>
+  <div class="card" style="margin-bottom:16px">
+    <h3>Интерфейсы и трафик</h3>
+    <table><thead><tr><th>Интерфейс</th><th class="right">Приём</th><th class="right">Передача</th>
+      <th class="right">Всего RX/TX</th><th>График</th></tr></thead>
+      <tbody>${ifaces || `<tr><td colspan="5" class="empty">нет интерфейсов</td></tr>`}</tbody></table>
+  </div>
+  <div class="grid c2">
+    <div class="card"><h3>Последние события</h3>
+      <table>${(await api("GET", "/api/events?limit=8")).events.map(e =>
+        `<tr><td class="mono muted">${fmtTime(e.ts)}</td>
+         <td><span class="pill ${e.kind === "ban" ? "drop" : e.kind === "unban" ? "accept" : "nat"}">${esc(e.kind)}</span></td>
+         <td>${esc(e.message)}</td></tr>`).join("") ||
+        `<tr><td class="empty">пусто</td></tr>`}</table></div>
+    <div class="card"><h3>Защита от брутфорса</h3>
+      <div class="kv" style="margin-bottom:10px">
+        <dt>Статус</dt><dd><span class="badge ${st.protect.enabled ? "ok" : "err"}">${st.protect.enabled ? "включена" : "выключена"}</span></dd>
+        <dt>Отслеживается IP</dt><dd>${st.protect.tracked_ips}</dd>
+        <dt>Активных банов</dt><dd>${st.protect.active_bans}</dd>
+        <dt>Порог GUI</dt><dd>${st.protect.settings.gui_fail} попыток / ${st.protect.settings.gui_window} c</dd>
+        <dt>Порог SSH/логи</dt><dd>${st.protect.settings.ssh_fail} / ${st.protect.settings.ssh_window} c</dd>
+        <dt>Авто-бан</dt><dd>${st.protect.settings.auto_ban ? "да" : "нет"} · TTL ${st.protect.settings.ban_minutes} мин</dd>
+      </div>
+      <button class="btn small" onclick="nav('protection')">Управление →</button></div>
+  </div>`;
+}
+
+function sparkline(rx, tx) {
+  if (!rx || !rx.length) return `<span class="muted">—</span>`;
+  const w = 120, h = 30;
+  const max = Math.max(...rx, ...tx, 1);
+  const path = (arr, color) => {
+    const pts = arr.map((v, i) => `${(i / (arr.length - 1 || 1) * w).toFixed(1)},${(h - v / max * (h - 4) - 2).toFixed(1)}`).join(" ");
+    return `<polyline fill="none" stroke="${color}" stroke-width="1.5" points="${pts}"/>`;
+  };
+  return `<svg class="spark" width="${w}" height="${h}">${path(rx, "#2f6fed")}${tx && tx.length ? path(tx, "#16a34a") : ""}</svg>`;
+}
+
+/* ===== rules ===== */
+async function renderRules(c) {
+  const { rules, zones } = await api("GET", "/api/rules");
+  const zoneOpts = (sel) => ["any", "wan", "lan", "vpn"]
+    .map(z => `<option value="${z}" ${sel === z ? "selected" : ""}>${z === "any" ? "любая" : z}</option>`).join("");
+  const rows = rules.map((r, i) => `<tr>
+    <td class="muted right">${i + 1}</td>
+    <td><b>${esc(r.name)}</b></td>
+    <td><span class="pill ${r.action === "accept" ? "accept" : "drop"}">${r.action}</span>
+        ${r.log ? '<span class="badge muted" title="логировать">📝</span>' : ""}</td>
+    <td class="mono">${esc(r.src_zone)}${r.src_addr ? " · " + esc(r.src_addr) : ""}</td>
+    <td class="mono">${esc(r.dst_zone)}${r.dst_addr ? " · " + esc(r.dst_addr) : ""}</td>
+    <td class="mono">${esc(r.proto)}${r.dport ? ":" + esc(r.dport) : ""}</td>
+    <td>${r.nat && r.nat !== "none" ? `<span class="pill nat">${esc(r.nat)}${r.nat_addr ? " → " + esc(r.nat_addr) + (r.nat_port ? ":" + r.nat_port : "") : ""}</span>` : '<span class="muted">—</span>'}</td>
+    <td><label class="tgl"><input type="checkbox" ${r.enabled ? "checked" : ""}
+        onchange="toggleRule(${r.id}, this.checked)"><i></i></label></td>
+    <td><div class="row-actions">
+      <button class="btn small" onclick="moveRule(${r.id},-1)" title="выше">▲</button>
+      <button class="btn small" onclick="moveRule(${r.id},1)" title="ниже">▼</button>
+      <button class="btn small" onclick='editRule(${JSON.stringify(r)})'>✏️</button>
+      <button class="btn small danger" onclick="delRule(${r.id})">🗑</button>
+    </div></td></tr>`).join("");
+  c.innerHTML = `
+  <div class="section-note">🧱 Правила выполняются сверху вниз. Default-политика: <b>drop</b>.
+  Белый список и чёрный список имеют приоритет над правилами.</div>
+  <div class="toolbar">
+    <button class="btn primary" onclick="editRule(null)">＋ Новое правило</button>
+    <span class="spacer"></span>
+    <span class="muted">Зоны: ${Object.entries(zones).map(([z, ifs]) => `<b>${z}</b>=[${ifs.join(", ") || "—"}]`).join(" · ")}</span>
+    <button class="btn small" onclick="nav('settings')">настроить зоны</button>
+  </div>
+  <div class="card" style="padding:6px 10px">
+    <table><thead><tr><th>#</th><th>Имя</th><th>Действие</th><th>Источник</th><th>Назначение</th>
+      <th>Сервис</th><th>NAT</th><th>On</th><th></th></tr></thead>
+      <tbody>${rows || `<tr><td colspan="9" class="empty">правил нет — создайте первое</td></tr>`}</tbody></table>
+  </div>`;
+}
+
+window.editRule = function (r) {
+  const isNew = !r;
+  r = r || { name: "", enabled: 1, src_zone: "lan", dst_zone: "wan", src_addr: "", dst_addr: "",
+    proto: "tcp", dport: "", action: "accept", log: 0, nat: "none", nat_addr: "", nat_port: 0 };
+  openModal(isNew ? "Новое правило" : `Правило: ${r.name}`, `
+  <div class="form-grid">
+    <div class="field full"><label>Имя</label><input id="f-name" value="${esc(r.name)}" placeholder="Например: HTTP наружу"></div>
+    <div class="field"><label>Зона-источник</label><select id="f-src_zone">${zoneSel(r.src_zone)}</select></div>
+    <div class="field"><label>Зона-назначение</label><select id="f-dst_zone">${zoneSel(r.dst_zone)}</select></div>
+    <div class="field"><label>Адрес источника (CIDR, через запятую)</label><input id="f-src_addr" value="${esc(r.src_addr)}" placeholder="пусто = любые"></div>
+    <div class="field"><label>Адрес назначения</label><input id="f-dst_addr" value="${esc(r.dst_addr)}"></div>
+    <div class="field"><label>Протокол</label><select id="f-proto">
+      ${["tcp","udp","icmp","any"].map(p => `<option ${r.proto === p ? "selected" : ""}>${p}</option>`).join("")}</select></div>
+    <div class="field"><label>Порты (напр. 80,443 или 1000-2000)</label><input id="f-dport" value="${esc(r.dport)}"></div>
+    <div class="field"><label>Действие</label><select id="f-action">
+      <option value="accept" ${r.action === "accept" ? "selected" : ""}>accept (разрешить)</option>
+      <option value="drop" ${r.action === "drop" ? "selected" : ""}>drop (заблокировать)</option></select></div>
+    <div class="field"><label>NAT</label><select id="f-nat" onchange="document.getElementById('dnat-fields').style.display=this.value==='dnat'||this.value==='snat'?'grid':'none'">
+      ${["none","masquerade","snat","dnat"].map(n => `<option ${r.nat === n ? "selected" : ""}>${n}</option>`).join("")}</select></div>
+    <div class="field full form-grid" id="dnat-fields" style="display:${r.nat === "dnat" || r.nat === "snat" ? "grid" : "none"}">
+      <div class="field"><label>${r.nat === "snat" ? "SNAT-адрес" : "Внутренний хост (DNAT)"}</label>
+        <input id="f-nat_addr" value="${esc(r.nat_addr)}" placeholder="192.168.1.10"></div>
+      <div class="field"><label>Порт назначения (0 = тот же)</label>
+        <input id="f-nat_port" type="number" value="${r.nat_port || 0}"></div>
+    </div>
+    <div class="field"><label>Логировать</label><select id="f-log">
+      <option value="0" ${!r.log ? "selected" : ""}>нет</option><option value="1" ${r.log ? "selected" : ""}>да</option></select></div>
+    <div class="field"><label>Включено</label><select id="f-enabled">
+      <option value="1" ${r.enabled ? "selected" : ""}>да</option><option value="0" ${!r.enabled ? "selected" : ""}>нет</option></select></div>
+  </div>
+  <div class="form-actions">
+    <button class="btn" onclick="closeModal()">Отмена</button>
+    <button class="btn primary" onclick="saveRule(${isNew ? "null" : r.id})">Сохранить</button>
+  </div>`);
+};
+function zoneSel(v) {
+  return ["any","wan","lan","vpn"].map(z => `<option value="${z}" ${v === z ? "selected" : ""}>${z === "any" ? "любая" : z}</option>`).join("");
+}
+window.saveRule = async function (id) {
+  const body = {
+    name: $("#f-name").value.trim(),
+    src_zone: $("#f-src_zone").value, dst_zone: $("#f-dst_zone").value,
+    src_addr: $("#f-src_addr").value.trim(), dst_addr: $("#f-dst_addr").value.trim(),
+    proto: $("#f-proto").value, dport: $("#f-dport").value.trim(),
+    action: $("#f-action").value, nat: $("#f-nat").value,
+    nat_addr: ($("#f-nat_addr") && $("#f-nat_addr").value.trim()) || "",
+    nat_port: parseInt(($("#f-nat_port") && $("#f-nat_port").value) || 0, 10),
+    log: parseInt($("#f-log").value, 10), enabled: parseInt($("#f-enabled").value, 10),
+  };
+  try {
+    await api(id ? "PUT" : "POST", id ? `/api/rules/${id}` : "/api/rules", body);
+    closeModal(); toast("Сохранено — не забудьте «Применить»", "ok"); setDirty(true); render();
+  } catch (e) { toast(e.message, "err"); }
+};
+window.toggleRule = async function (id, on) {
+  try { await api("PUT", `/api/rules/${id}`, { enabled: on ? 1 : 0 }); setDirty(true); }
+  catch (e) { toast(e.message, "err"); render(); }
+};
+window.moveRule = async function (id, delta) {
+  try { await api("POST", `/api/rules/${id}/move`, { delta }); render(); }
+  catch (e) { toast(e.message, "err"); }
+};
+window.delRule = async function (id) {
+  if (!confirm("Удалить правило?")) return;
+  try { await api("DELETE", `/api/rules/${id}`); setDirty(true); toast("Удалено", "ok"); render(); }
+  catch (e) { toast(e.message, "err"); }
+};
+
+/* ===== traffic / QoS ===== */
+async function renderTraffic(c) {
+  const { queues, mode } = await api("GET", "/api/qos");
+  const ifaces = (STATE.status?.interfaces || (await api("GET", "/api/status")).interfaces);
+  const ifaceOpts = (sel) => ifaces.map(i => `<option value="${i.name}" ${sel === i.name ? "selected" : ""}>${i.name}</option>`).join("");
+  const rows = queues.map(q => `<tr>
+    <td><b>${esc(q.name)}</b></td>
+    <td class="mono">${esc(q.iface)}</td>
+    <td class="mono">${esc(q.target || "по умолчанию")}</td>
+    <td class="mono">${q.rate_kbps} кбит/с</td>
+    <td class="mono">${q.ceil_kbps} кбит/с</td>
+    <td>${q.prio}</td>
+    <td><label class="tgl"><input type="checkbox" ${q.enabled ? "checked" : ""}
+        onchange="toggleQos(${q.id}, this.checked)"><i></i></label></td>
+    <td><div class="row-actions">
+      <button class="btn small" onclick='editQos(${JSON.stringify(q)})'>✏️</button>
+      <button class="btn small danger" onclick="delQos(${q.id})">🗑</button></div></td></tr>`).join("");
+  c.innerHTML = `
+  <div class="section-note">🚦 Очереди tc-HTB: <b>rate</b> — гарантированная полоса, <b>ceil</b> — максимум.
+  Target = IP/CIDR клиента (напр. 192.168.1.50/32). Режим движка: <b>${mode}</b>.</div>
+  <div class="toolbar"><button class="btn primary" onclick="editQos(null)">＋ Новая очередь</button></div>
+  <div class="card" style="padding:6px 10px">
+    <table><thead><tr><th>Имя</th><th>Интерфейс</th><th>Цель</th><th>Rate</th><th>Ceil</th>
+      <th>Prio</th><th>On</th><th></th></tr></thead>
+      <tbody>${rows || `<tr><td colspan="8" class="empty">очередей нет</td></tr>`}</tbody></table></div>`;
+}
+window.editQos = function (q) {
+  const isNew = !q;
+  q = q || { name: "", iface: "", target: "", rate_kbps: 1000, ceil_kbps: 10000, prio: 3, enabled: 1 };
+  const ifaces = (STATE.status?.interfaces || []).map(i => i.name);
+  openModal(isNew ? "Новая очередь" : `Очередь: ${q.name}`, `
+  <div class="form-grid">
+    <div class="field"><label>Имя</label><input id="q-name" value="${esc(q.name)}"></div>
+    <div class="field"><label>Интерфейс</label><input id="q-iface" list="q-ifaces" value="${esc(q.iface)}" placeholder="eth0">
+      <datalist id="q-ifaces">${ifaces.map(i => `<option value="${i}">`).join("")}</datalist></div>
+    <div class="field full"><label>Цель (IP/CIDR, пусто = весь трафик интерфейса)</label>
+      <input id="q-target" value="${esc(q.target)}" placeholder="192.168.1.0/24"></div>
+    <div class="field"><label>Rate — гарантированно, кбит/с</label><input id="q-rate" type="number" value="${q.rate_kbps}"></div>
+    <div class="field"><label>Ceil — максимум, кбит/с</label><input id="q-ceil" type="number" value="${q.ceil_kbps}"></div>
+    <div class="field"><label>Приоритет (1 — высший)</label><input id="q-prio" type="number" min="1" max="7" value="${q.prio}"></div>
+  </div>
+  <div class="form-actions">
+    <button class="btn" onclick="closeModal()">Отмена</button>
+    <button class="btn primary" onclick="saveQos(${isNew ? "null" : q.id})">Сохранить</button>
+  </div>`);
+};
+window.saveQos = async function (id) {
+  const body = {
+    name: $("#q-name").value.trim(), iface: $("#q-iface").value.trim(),
+    target: $("#q-target").value.trim(),
+    rate_kbps: parseInt($("#q-rate").value, 10) || 1000,
+    ceil_kbps: parseInt($("#q-ceil").value, 10) || 1000,
+    prio: parseInt($("#q-prio").value, 10) || 3,
+  };
+  try {
+    await api(id ? "PUT" : "POST", id ? `/api/qos/${id}` : "/api/qos", body);
+    closeModal(); setDirty(true); toast("Сохранено", "ok"); render();
+  } catch (e) { toast(e.message, "err"); }
+};
+window.toggleQos = async function (id, on) {
+  try { await api("PUT", `/api/qos/${id}`, { enabled: on ? 1 : 0 }); setDirty(true); }
+  catch (e) { toast(e.message, "err"); render(); }
+};
+window.delQos = async function (id) {
+  if (!confirm("Удалить очередь?")) return;
+  try { await api("DELETE", `/api/qos/${id}`); setDirty(true); render(); }
+  catch (e) { toast(e.message, "err"); }
+};
+
+/* ===== protection ===== */
+async function renderProtection(c) {
+  const d = await api("GET", "/api/protection");
+  const s = d.stats.settings;
+  const banRows = d.bans.map(b => `<tr>
+    <td class="mono"><b>${esc(b.ip)}</b></td>
+    <td><span class="badge ${b.source === "manual" ? "muted" : "err"}">${esc(b.source)}</span></td>
+    <td>${esc(b.reason)}</td>
+    <td class="mono muted">${fmtTime(b.created)}</td>
+    <td class="mono">${b.until ? fmtTime(b.until) : "постоянный"}</td>
+    <td class="right"><button class="btn small" onclick="unbanIp('${esc(b.ip)}')">Снять</button></td></tr>`).join("");
+  const wlRows = d.whitelist.map(w => `<tr>
+    <td class="mono"><b>${esc(w.ip)}</b></td><td>${esc(w.comment)}</td>
+    <td class="mono muted">${fmtTime(w.created)}</td>
+    <td class="right"><button class="btn small danger" onclick="delWl('${esc(w.ip)}')">✕</button></td></tr>`).join("");
+  c.innerHTML = `
+  <div class="section-note">🚧 Движок следит за логами (sshd, веб-логины, попытки входа в GUI)
+  и банит IP по порогу в nftables-набор с TTL. Whitelist имеет приоритет и никогда не банится.</div>
+  <div class="grid c2" style="margin-bottom:16px">
+    <div class="card"><h3>Параметры защиты</h3>
+      <div class="form-grid">
+        <div class="field"><label>Включена</label>
+          <select id="p-enabled"><option value="1" ${s.enabled ? "selected" : ""}>да</option>
+          <option value="0" ${!s.enabled ? "selected" : ""}>нет</option></select></div>
+        <div class="field"><label>Авто-бан</label>
+          <select id="p-auto"><option value="1" ${s.auto_ban ? "selected" : ""}>да</option>
+          <option value="0" ${!s.auto_ban ? "selected" : ""}>нет</option></select></div>
+        <div class="field"><label>Порог входа в GUI (за окно)</label><input id="p-guif" type="number" value="${s.gui_fail}"></div>
+        <div class="field"><label>Окно GUI, сек</label><input id="p-guiw" type="number" value="${s.gui_window}"></div>
+        <div class="field"><label>Порог SSH/логи</label><input id="p-sshf" type="number" value="${s.ssh_fail}"></div>
+        <div class="field"><label>Окно SSH, сек</label><input id="p-sshw" type="number" value="${s.ssh_window}"></div>
+        <div class="field"><label>Время бана, мин</label><input id="p-banm" type="number" value="${s.ban_minutes}"></div>
+        <div class="field" style="display:flex;align-items:flex-end">
+          <button class="btn primary" onclick="saveProt()">Сохранить</button></div>
+      </div>
+      <div class="stat-sub" style="margin-top:8px">Отслеживается IP: <b>${d.stats.tracked_ips}</b> ·
+        активных банов: <b>${d.stats.active_bans}</b></div>
+    </div>
+    <div class="card"><h3>Ручное управление</h3>
+      <div class="form-grid">
+        <div class="field full"><label>Заблокировать IP (вручную)</label>
+          <input id="m-ban-ip" placeholder="1.2.3.4"></div>
+        <div class="field"><label>Время, мин (0 = навсегда)</label><input id="m-ban-ttl" type="number" value="60"></div>
+        <div class="field" style="display:flex;align-items:flex-end">
+          <button class="btn danger" onclick="manualBan()">Заблокировать</button></div>
+        <div class="field full"><label>Whitelist — IP или CIDR (не банить, всегда пускать)</label>
+          <input id="m-wl-ip" placeholder="10.0.0.0/8 или 1.2.3.4"></div>
+        <div class="field"><label>Комментарий</label><input id="m-wl-note" placeholder="админы"></div>
+        <div class="field" style="display:flex;align-items:flex-end">
+          <button class="btn primary" onclick="addWl()">＋ В whitelist</button></div>
+      </div>
+    </div>
+  </div>
+  <div class="card" style="margin-bottom:16px;padding:6px 10px">
+    <h3 style="padding:10px 8px 0">Чёрный список (авто- и ручные баны)</h3>
+    <table><thead><tr><th>IP</th><th>Источник</th><th>Причина</th><th>Создан</th><th>До</th><th></th></tr></thead>
+      <tbody>${banRows || `<tr><td colspan="6" class="empty">заблокированных IP нет 🎉</td></tr>`}</tbody></table></div>
+  <div class="card" style="padding:6px 10px">
+    <h3 style="padding:10px 8px 0">Белый список</h3>
+    <table><thead><tr><th>IP/CIDR</th><th>Комментарий</th><th>Добавлен</th><th></th></tr></thead>
+      <tbody>${wlRows || `<tr><td colspan="4" class="empty">пусто</td></tr>`}</tbody></table></div>`;
+}
+window.saveProt = async function () {
+  const body = {
+    enabled: parseInt($("#p-enabled").value, 10) === 1,
+    auto_ban: parseInt($("#p-auto").value, 10) === 1,
+    gui_fail: parseInt($("#p-guif").value, 10) || 5,
+    gui_window: parseInt($("#p-guiw").value, 10) || 300,
+    ssh_fail: parseInt($("#p-sshf").value, 10) || 5,
+    ssh_window: parseInt($("#p-sshw").value, 10) || 600,
+    ban_minutes: parseInt($("#p-banm").value, 10) || 60,
+  };
+  try { await api("PUT", "/api/settings", { protection: body }); toast("Настройки защиты сохранены", "ok"); render(); }
+  catch (e) { toast(e.message, "err"); }
+};
+window.manualBan = async function () {
+  const ip = $("#m-ban-ip").value.trim();
+  if (!ip) return toast("Укажите IP", "err");
+  try {
+    await api("POST", "/api/protection/ban", { ip, ttl_minutes: parseInt($("#m-ban-ttl").value, 10) || 0, reason: "manual" });
+    toast(`${ip} заблокирован`, "ok"); render();
+  } catch (e) { toast(e.message, "err"); }
+};
+window.unbanIp = async function (ip) {
+  try { await api("POST", "/api/protection/unban", { ip }); toast(`${ip} разблокирован`, "ok"); render(); }
+  catch (e) { toast(e.message, "err"); }
+};
+window.addWl = async function () {
+  const ip = $("#m-wl-ip").value.trim();
+  if (!ip) return toast("Укажите IP/CIDR", "err");
+  try {
+    await api("POST", "/api/protection/whitelist", { ip, comment: $("#m-wl-note").value.trim() });
+    toast(`${ip} в whitelist`, "ok"); setDirty(true); render();
+  } catch (e) { toast(e.message, "err"); }
+};
+window.delWl = async function (ip) {
+  try { await api("DELETE", `/api/protection/whitelist?ip=${encodeURIComponent(ip)}`); setDirty(true); render(); }
+  catch (e) { toast(e.message, "err"); }
+};
+
+/* ===== vpn ===== */
+async function renderVpn(c) {
+  const d = await api("GET", "/api/vpn");
+  const srv = d.server;
+  const peerRows = d.peers.map(p => {
+    const live = (srv.peers || []).find(x => x.pubkey === p.pubkey);
+    const hs = live && live.latest_handshake ? fmtTime(live.latest_handshake) : "—";
+    const rx = live ? fmtBytes(live.rx) : "—", tx = live ? fmtBytes(live.tx) : "—";
+    return `<tr>
+      <td><b>${esc(p.name)}</b></td>
+      <td class="mono">${esc(p.ip)}</td>
+      <td class="mono muted" title="${esc(p.pubkey)}">${esc(p.pubkey.slice(0, 12))}…</td>
+      <td class="mono">${hs}</td>
+      <td class="mono">${rx} / ${tx}</td>
+      <td><label class="tgl"><input type="checkbox" ${p.enabled ? "checked" : ""}
+          onchange="togglePeer(${p.id}, this.checked)"><i></i></label></td>
+      <td><div class="row-actions">
+        <button class="btn small" onclick="dlPeer(${p.id})">⬇ conf</button>
+        <button class="btn small" onclick="showPeerQr(${p.id}, '${esc(p.name)}')">QR</button>
+        <button class="btn small danger" onclick="delPeer(${p.id})">🗑</button></div></td></tr>`;
+  }).join("");
+  c.innerHTML = `
+  <div class="section-note">🔐 WireGuard-сервер: раздавайте клиентам конфиги (conf/QR).
+  Ключевая пара генерируется автоматически (X25519).</div>
+  <div class="grid c4" style="margin-bottom:16px">
+    <div class="card"><h3>Статус сервера</h3>
+      <span class="badge ${srv.running ? "ok" : srv.mode === "sim" ? "warn" : "err"}">
+        ${srv.running ? "running" : srv.mode === "sim" ? "sim mode" : "stopped"}</span>
+      <div class="stat-sub" style="margin-top:8px">${esc(srv.iface)} · :${srv.port}</div>
+      <div class="stat-sub mono">${esc(srv.addr)}</div></div>
+    <div class="card"><h3>Публичный ключ</h3>
+      <div class="mono" style="word-break:break-all;font-size:11px">${esc(srv.public_key)}</div>
+      <button class="btn small" style="margin-top:8px" onclick="copyText('${esc(srv.public_key)}')">📋 Копировать</button></div>
+    <div class="card"><h3>Пиры</h3><div class="stat-val">${d.peers.length}</div>
+      <div class="stat-sub">активных рукопожатий: ${(srv.peers || []).filter(p => p.latest_handshake).length}</div></div>
+    <div class="card"><h3>Endpoint для клиентов</h3>
+      <div class="mono">${esc(srv.endpoint || "—")}:${srv.port}</div>
+      <div class="stat-sub">укажите во вкладке «Настройки»</div></div>
+  </div>
+  <div class="toolbar">
+    <button class="btn primary" onclick="addPeer()">＋ Новый клиент</button>
+    <span class="spacer"></span>
+    <button class="btn" onclick="applyVpn()">⚙ Применить конфиг WG</button>
+    <button class="btn" onclick="showSrvConf()">📄 Конфиг сервера</button>
+  </div>
+  <div class="card" style="padding:6px 10px">
+    <table><thead><tr><th>Имя</th><th>IP клиента</th><th>Публичный ключ</th><th>Handshake</th>
+      <th>RX/TX</th><th>On</th><th></th></tr></thead>
+      <tbody>${peerRows || `<tr><td colspan="7" class="empty">клиентов нет — добавьте первого</td></tr>`}</tbody></table></div>`;
+}
+window.addPeer = async function () {
+  const ip = await (async () => {
+    try { const s = await api("GET", "/api/settings"); return ""; } catch (_) { return ""; }
+  })();
+  openModal("Новый VPN-клиент", `
+  <div class="form-grid">
+    <div class="field"><label>Имя</label><input id="v-name" placeholder="Ноутбук Ивана"></div>
+    <div class="field"><label>IP (пусто = авто из пула)</label><input id="v-ip" placeholder="10.99.0.10"></div>
+    <div class="field full"><label>AllowedIPs сервера для этого пира (пусто = только его IP/32)</label>
+      <input id="v-allowed" placeholder="10.99.0.0/24"></div>
+  </div>
+  <div class="form-actions">
+    <button class="btn" onclick="closeModal()">Отмена</button>
+    <button class="btn primary" onclick="savePeer()">Создать</button></div>`);
+};
+window.savePeer = async function () {
+  try {
+    const r = await api("POST", "/api/vpn/peers", {
+      name: $("#v-name").value.trim(), ip: $("#v-ip").value.trim(),
+      allowed: $("#v-allowed").value.trim(),
+    });
+    closeModal(); toast(`Клиент «${r.peer.name}» создан`, "ok"); setDirty(true); render();
+  } catch (e) { toast(e.message, "err"); }
+};
+window.togglePeer = async function (id, on) {
+  try { await api("PUT", `/api/vpn/peers/${id}`, { enabled: on }); setDirty(true); }
+  catch (e) { toast(e.message, "err"); }
+};
+window.delPeer = async function (id) {
+  if (!confirm("Удалить клиента?")) return;
+  try { await api("DELETE", `/api/vpn/peers/${id}`); setDirty(true); render(); }
+  catch (e) { toast(e.message, "err"); }
+};
+window.dlPeer = function (id) { window.open(`/api/vpn/peer/${id}/config?format=text`, "_blank"); };
+window.showPeerQr = async function (id, name) {
+  try {
+    const r = await api("GET", `/api/vpn/peer/${id}/config`);
+    openModal(`QR — ${name}`, `
+      <div class="section-note">Сканируйте приложением WireGuard. Если QR не отображается —
+      скачайте .conf кнопкой ⬇.</div>
+      <div style="text-align:center"><pre class="code" style="text-align:left;display:inline-block">${esc(r.config)}</pre></div>
+      <div class="form-actions"><button class="btn primary" onclick="dlPeer(${id});closeModal()">⬇ Скачать conf</button></div>`);
+  } catch (e) { toast(e.message, "err"); }
+};
+window.showSrvConf = async function () {
+  const d = await api("GET", "/api/ruleset"); // just to keep API warm
+  const st = await api("GET", "/api/status");
+  openModal("Конфиг WireGuard-сервера", `<pre class="code" id="srv-conf">загрузка…</pre>
+    <div class="form-actions"><button class="btn" onclick="closeModal()">Закрыть</button></div>`);
+  // fetch via vpn endpoint: build from public API — server config not exposed fully (private key hidden).
+  $("#srv-conf").textContent =
+`# Серверный конфиг хранится в БД и применяется кнопкой «Применить конфиг WG».
+# Публичный ключ: ${st.wg.public_key}
+# ListenPort: ${st.wg.port}
+# Address: ${st.wg.addr}
+# Полный конфиг (с приватным ключом) смотрите на сервере: data/fwgate.db → settings.wg
+# или файл /etc/wireguard/wg0.conf после применения.`;
+};
+window.applyVpn = async function () {
+  try { const r = await api("POST", "/api/vpn/apply"); toast(r.msg, r.ok ? "ok" : "err"); if (r.ok) setDirty(false); render(); }
+  catch (e) { toast(e.message, "err"); }
+};
+window.copyText = function (t) {
+  navigator.clipboard?.writeText(t).then(() => toast("Скопировано", "ok"));
+};
+
+/* ===== isp ===== */
+async function renderIsp(c) {
+  const st = await api("GET", "/api/isp");
+  const set = (await api("GET", "/api/settings")).pppoe;
+  const stateBadge = { up: ["ok", "online"], down: ["err", "offline"], connecting: ["warn", "connecting…"] }[st.state] || ["muted", st.state];
+  c.innerHTML = `
+  <div class="section-note">🌐 Подключение к провайдеру по PPPoE (pppd). Логин/пароль хранятся
+  в конфиге <span class="mono">/etc/ppp/peers</span>, авто-реконнект включён (persist).</div>
+  <div class="grid c4" style="margin-bottom:16px">
+    <div class="card"><h3>Состояние</h3>
+      <span class="badge ${stateBadge[0]}">${stateBadge[1]}</span>
+      <div class="stat-sub" style="margin-top:8px">IP: <b class="mono">${esc(st.ip || "—")}</b></div></div>
+    <div class="card"><h3>Интерфейс</h3><div class="stat-val" style="font-size:18px">${esc(st.iface || "—")}</div>
+      <div class="stat-sub">peer: ${esc(st.peer)} · MTU ${st.mtu}</div></div>
+    <div class="card"><h3>Учётная запись</h3><div class="stat-val" style="font-size:18px">${esc(st.user || "—")}</div>
+      <div class="stat-sub">режим: ${st.mode}</div></div>
+    <div class="card"><h3>Управление</h3>
+      <div style="display:flex;gap:8px;margin-top:4px">
+        <button class="btn primary small" onclick="ispAct('connect')">▶ Connect</button>
+        <button class="btn danger small" onclick="ispAct('disconnect')">■ Disconnect</button>
+      </div>
+      <div class="stat-sub" style="margin-top:8px">persist: ${st.persist ? "да" : "нет"}</div></div>
+  </div>
+  <div class="card" style="max-width:640px">
+    <h3>Параметры PPPoE</h3>
+    <div class="form-grid">
+      <div class="field"><label>WAN-интерфейс</label><input id="i-iface" value="${esc(set.iface)}" placeholder="eth0"></div>
+      <div class="field"><label>Имя peer-файла</label><input id="i-peer" value="${esc(set.peer)}"></div>
+      <div class="field"><label>Логин провайдера</label><input id="i-user" value="${esc(set.user)}"></div>
+      <div class="field"><label>Пароль провайдера</label><input id="i-pass" type="password"
+        value="" placeholder="${set.pass ? "•••• (изменить)" : "пароль"}"></div>
+      <div class="field"><label>MTU</label><input id="i-mtu" type="number" value="${set.mtu}"></div>
+    </div>
+    <div class="form-actions"><button class="btn primary" onclick="saveIsp()">Сохранить</button></div>
+  </div>`;
+}
+window.ispAct = async function (act) {
+  try { const r = await api("POST", `/api/isp/${act}`); toast(r.msg, r.ok ? "ok" : "err"); setTimeout(render, 600); }
+  catch (e) { toast(e.message, "err"); }
+};
+window.saveIsp = async function () {
+  const body = {
+    iface: $("#i-iface").value.trim(), peer: $("#i-peer").value.trim() || "fwgate",
+    user: $("#i-user").value.trim(), mtu: parseInt($("#i-mtu").value, 10) || 1492,
+    enabled: true,
+  };
+  const pass = $("#i-pass").value;
+  if (pass) body.pass = pass;
+  try { await api("PUT", "/api/settings", { pppoe: body }); toast("PPPoE сохранён", "ok"); render(); }
+  catch (e) { toast(e.message, "err"); }
+};
+
+/* ===== logs ===== */
+/* ===== failover (provider redundancy) ===== */
+async function renderFailover(c) {
+  const fo = await api("GET", "/api/failover");
+  const chRows = fo.channels.map((ch, i) => `<tr>
+    <td><b>${esc(ch.name)}</b> ${ch.active ? '<span class="badge ok">ACTIVE</span>' : ""}</td>
+    <td class="mono">${esc(ch.iface)}</td>
+    <td class="mono">${esc(ch.gateway || "auto")}</td>
+    <td>${ch.priority}</td>
+    <td>${ch.up === null || ch.up === undefined ? '<span class="badge muted">нет данных</span>'
+      : ch.up ? '<span class="badge ok">OK</span>' : `<span class="badge err">DOWN (${ch.fails})</span>`}</td>
+    <td>${ch.successes}</td>
+    <td class="right"><div class="row-actions">
+      ${ch.active ? "" : `<button class="btn small" onclick="foSwitch('${esc(ch.iface)}')">→ этот</button>`}
+      <button class="btn small" onclick='editChannel(${JSON.stringify(ch)})'>✏️</button>
+      <button class="btn small danger" onclick="delChannel('${esc(ch.iface)}')">🗑</button>
+    </div></td></tr>`).join("");
+  c.innerHTML = `
+  <div class="section-note">🔀 Резервирование каналов провайдера: основной WAN проверяется
+  <b>пингом через свой интерфейс</b> (не только link-up). При ${fo.fail_threshold} подряд неудачах —
+  переключение на резерв; после ${fo.recover_threshold} успешных пингов основного —
+  <b>автоматический возврат (failback)</b>. Каналы ниже по приоритету (число больше) — резервные.</div>
+  <div class="grid c4" style="margin-bottom:16px">
+    <div class="card"><h3>Статус</h3>
+      <span class="badge ${fo.enabled ? "ok" : "muted"}">${fo.enabled ? "мониторинг включён" : "выключен"}</span>
+      <div class="stat-sub" style="margin-top:8px">Активный канал: <b class="mono">${esc(fo.active || "—")}</b></div>
+      <div class="stat-sub">Режим: ${fo.mode}</div></div>
+    <div class="card"><h3>Проверка</h3>
+      <div class="stat-sub">Интервал: <b>${fo.interval} c</b></div>
+      <div class="stat-sub">Цели: <span class="mono">${fo.ping_targets.map(esc).join(", ")}</span></div>
+      <button class="btn small" style="margin-top:8px" onclick="foCheck()">🔍 Проверить сейчас</button></div>
+    <div class="card"><h3>Пороги</h3>
+      <div class="stat-sub">Переключение после: <b>${fo.fail_threshold}</b> неудач</div>
+      <div class="stat-sub">Возврат после: <b>${fo.recover_threshold}</b> успехов</div></div>
+    <div class="card"><h3>Управление</h3>
+      <label class="tgl" style="vertical-align:middle"><input type="checkbox" ${fo.enabled ? "checked" : ""}
+        onchange="foToggle(this.checked)"><i></i></label>
+      <span class="stat-sub" style="margin-left:8px">авто-режим</span>
+      <div style="margin-top:8px"><button class="btn small primary" onclick="editChannel(null)">＋ Канал</button></div></div>
+  </div>
+  <div class="grid c2" style="margin-bottom:16px">
+    <div class="card"><h3>Параметры мониторинга</h3>
+      <div class="form-grid">
+        <div class="field"><label>Интервал проверки, сек</label>
+          <input id="fo-int" type="number" min="3" value="${fo.interval}"></div>
+        <div class="field"><label>Цели пинга (через запятую)</label>
+          <input id="fo-targets" value="${esc(fo.ping_targets.join(", "))}"></div>
+        <div class="field"><label>Неудач до переключения</label>
+          <input id="fo-fail" type="number" min="1" value="${fo.fail_threshold}"></div>
+        <div class="field"><label>Успехов до возврата</label>
+          <input id="fo-rec" type="number" min="1" value="${fo.recover_threshold}"></div>
+      </div>
+      <div class="form-actions"><button class="btn primary" onclick="foSave()">Сохранить</button></div>
+    </div>
+    <div class="card"><h3>Как это работает</h3>
+      <ol style="padding-left:18px;line-height:1.7;font-size:13px">
+        <li>Каждые ${fo.interval} сек пинг идёт <b>через интерфейс канала</b> (<span class="mono">ping -I eth0</span>), т.е. проверяется реальный трафик провайдера, а не только link-up.</li>
+        <li>${fo.fail_threshold} подряд ошибок → активный канал помечается DOWN, маршрут по умолчанию переключается на здоровый резерв (приоритет ниже = выше).</li>
+        <li>Основной канал отвечает ${fo.rec_th || fo.recover_threshold} раз подряд → <b>failback</b>: маршрут возвращается на него.</li>
+        <li>Все переключения пишутся в журнал с типом <span class="pill nat">failover</span>.</li>
+      </ol></div>
+  </div>
+  <div class="card" style="padding:6px 10px">
+    <h3 style="padding:10px 8px 0">Каналы провайдеров</h3>
+    <table><thead><tr><th>Канал</th><th>Интерфейс</th><th>Шлюз</th><th>Приоритет</th>
+      <th>Состояние</th><th>Успехов</th><th></th></tr></thead>
+      <tbody>${chRows || `<tr><td colspan="7" class="empty">каналов нет — добавьте основной WAN и резервный</td></tr>`}</tbody></table></div>`;
+}
+window.foSave = async function () {
+  try {
+    await api("PUT", "/api/failover", {
+      interval: parseInt($("#fo-int").value, 10) || 10,
+      ping_targets: $("#fo-targets").value.split(",").map(x => x.trim()).filter(Boolean),
+      fail_threshold: parseInt($("#fo-fail").value, 10) || 3,
+      recover_threshold: parseInt($("#fo-rec").value, 10) || 3,
+    });
+    toast("Сохранено", "ok"); render();
+  } catch (e) { toast(e.message, "err"); }
+};
+window.foToggle = async function (on) {
+  try { await api("PUT", "/api/failover", { enabled: on }); toast(on ? "Мониторинг включён" : "Мониторинг выключен", "ok"); render(); }
+  catch (e) { toast(e.message, "err"); }
+};
+window.foCheck = async function () {
+  try { const r = await api("POST", "/api/failover/check", {}); toast(`Активный: ${r.active || "—"}`, "ok"); render(); }
+  catch (e) { toast(e.message, "err"); }
+};
+window.foSwitch = async function (iface) {
+  try { await api("POST", "/api/failover/switch", { iface }); toast(`Переключено на ${iface}`, "ok"); render(); }
+  catch (e) { toast(e.message, "err"); }
+};
+window.editChannel = function (ch) {
+  const isNew = !ch;
+  ch = ch || { name: "", iface: "", gateway: "", priority: 50 };
+  openModal(isNew ? "Новый канал провайдера" : `Канал: ${ch.name}`, `
+  <div class="form-grid">
+    <div class="field"><label>Название</label><input id="fc-name" value="${esc(ch.name)}" placeholder="Провайдер А"></div>
+    <div class="field"><label>Интерфейс</label><input id="fc-iface" value="${esc(ch.iface)}" placeholder="eth0 / ppp0"></div>
+    <div class="field"><label>Шлюз (пусто = авто/DHCP)</label><input id="fc-gw" value="${esc(ch.gateway || "")}"></div>
+    <div class="field"><label>Приоритет (0 — основной, больше — резерв)</label>
+      <input id="fc-prio" type="number" min="0" value="${ch.priority}"></div>
+  </div>
+  <div class="form-actions">
+    <button class="btn" onclick="closeModal()">Отмена</button>
+    <button class="btn primary" onclick="saveChannel(${isNew ? "null" : JSON.stringify(ch.iface)})">Сохранить</button>
+  </div>`);
+};
+window.saveChannel = async function (oldIface) {
+  const ch = {
+    name: $("#fc-name").value.trim(), iface: $("#fc-iface").value.trim(),
+    gateway: $("#fc-gw").value.trim(), priority: parseInt($("#fc-prio").value, 10) || 0,
+  };
+  if (!ch.iface) return toast("Укажите интерфейс", "err");
+  try {
+    const cur = await api("GET", "/api/failover");
+    let channels = cur.channels.filter(x => x.iface !== oldIface).map(x => ({
+      name: x.name, iface: x.iface, gateway: x.gateway, priority: x.priority,
+    }));
+    channels.push(ch);
+    await api("PUT", "/api/failover", { channels });
+    closeModal(); setDirty(true); toast("Канал сохранён", "ok"); render();
+  } catch (e) { toast(e.message, "err"); }
+};
+window.delChannel = async function (iface) {
+  if (!confirm("Удалить канал?")) return;
+  try {
+    const cur = await api("GET", "/api/failover");
+    const channels = cur.channels.filter(x => x.iface !== iface).map(x => ({
+      name: x.name, iface: x.iface, gateway: x.gateway, priority: x.priority,
+    }));
+    await api("PUT", "/api/failover", { channels });
+    render();
+  } catch (e) { toast(e.message, "err"); }
+};
+
+/* ===== wlan (multiple APs) ===== */
+async function renderWlan(c) {
+  const w = await api("GET", "/api/wlan");
+  const zones = (STATE.settings && STATE.settings.zones) ||
+    (await api("GET", "/api/settings")).zones;
+  const apRows = w.aps.map(ap => `<tr>
+    <td><b>${esc(ap.ssid)}</b></td>
+    <td class="mono">${esc(ap.iface)}</td>
+    <td>${ap.channel} <span class="muted">(${ap.band === "a" ? "5 ГГц" : "2.4 ГГц"})</span></td>
+    <td>${ap.pass_set ? "🔒 WPA2" : '<span class="badge warn">открытая</span>'}</td>
+    <td class="mono">${esc(ap.zone)}</td>
+    <td>${ap.running ? '<span class="badge ok">AP up</span>' : '<span class="badge muted">down</span>'}
+      ${ap.clients !== null && ap.clients !== undefined ? `<span class="badge muted">${ap.clients} кл.</span>` : ""}</td>
+    <td><label class="tgl"><input type="checkbox" ${ap.enabled ? "checked" : ""}
+        onchange="toggleAp(${ap.id}, this.checked)"><i></i></label></td>
+    <td><div class="row-actions">
+      <button class="btn small" onclick='editAp(${JSON.stringify(ap)})'>✏️</button>
+      <button class="btn small danger" onclick="delAp(${ap.id})">🗑</button>
+    </div></td></tr>`).join("");
+  const zoneOpts = (sel) => Object.keys(zones).map(z =>
+    `<option value="${z}" ${sel === z ? "selected" : ""}>${z}</option>`).join("");
+  c.innerHTML = `
+  <div class="section-note">📶 Несколько Wi-Fi точек доступа (hostapd): на разные адаптеры
+  и/или разные SSID. Каждый AP попадает в выбранную зону фаервола (по умолчанию <b>lan</b>) —
+  к Wi-Fi клиентам сразу применяются политики. Пароль WPA2: 8–63 символов (пусто = открытая).</div>
+  <div class="grid c4" style="margin-bottom:16px">
+    <div class="card"><h3>Режим</h3>
+      <span class="badge ${w.mode === "live" ? "ok" : "warn"}">${w.mode}</span>
+      <div class="stat-sub" style="margin-top:8px">hostapd: ${w.hostapd ? "установлен" : "не найден"}</div></div>
+    <div class="card"><h3>Адаптеры</h3>
+      <div class="mono" style="font-size:13px">${(w.adapters || []).map(esc).join(", ") || "не обнаружены"}</div>
+      <div class="stat-sub">нужны драйверы с поддержкой AP (nl80211)</div></div>
+    <div class="card"><h3>Точки доступа</h3><div class="stat-val">${w.aps.length}</div>
+      <div class="stat-sub">активных: ${w.aps.filter(a => a.running).length}</div></div>
+    <div class="card"><h3>Управление</h3>
+      <button class="btn primary small" onclick="editAp(null)">＋ Новая точка</button>
+      <div style="margin-top:8px"><button class="btn small" onclick="applyAll()">⚙ Применить всё</button></div></div>
+  </div>
+  <div class="card" style="padding:6px 10px">
+    <table><thead><tr><th>SSID</th><th>Интерфейс</th><th>Канал</th><th>Шифрование</th>
+      <th>Зона</th><th>Статус</th><th>On</th><th></th></tr></thead>
+      <tbody>${apRows || `<tr><td colspan="8" class="empty">точек доступа нет — создайте первую</td></tr>`}</tbody></table></div>
+  ${w.last_error ? `<div class="section-note" style="margin-top:14px;background:#fef2f2;border-color:#fecaca;color:#b91c1c">Ошибка: ${esc(w.last_error)}</div>` : ""}`;
+
+  // stash zone options for modal
+  window._zoneOpts = zoneOpts;
+}
+window.editAp = function (ap) {
+  const isNew = !ap;
+  ap = ap || { ssid: "", iface: "", pass: "", channel: 6, zone: "lan", country: "BY", enabled: 1 };
+  const zoneOpts = window._zoneOpts || ((s) => `<option>lan</option>`);
+  openModal(isNew ? "Новая Wi-Fi точка" : `AP: ${ap.ssid}`, `
+  <div class="form-grid">
+    <div class="field"><label>SSID</label><input id="wa-ssid" value="${esc(ap.ssid)}"></div>
+    <div class="field"><label>Интерфейс</label><input id="wa-iface" value="${esc(ap.iface)}" placeholder="wlan0"></div>
+    <div class="field full"><label>Пароль WPA2 (8–63, пусто = открытая сеть)</label>
+      <input id="wa-pass" type="text" value="${esc(ap.pass || "")}" placeholder="минимум 8 символов"></div>
+    <div class="field"><label>Канал (1–14 = 2.4 ГГц, 36–196 = 5 ГГц)</label>
+      <input id="wa-ch" type="number" min="1" max="196" value="${ap.channel}"></div>
+    <div class="field"><label>Страна (для DFS/мощности)</label>
+      <input id="wa-country" maxlength="2" value="${esc(ap.country || "BY")}" placeholder="BY"></div>
+    <div class="field"><label>Зона фаервола</label><select id="wa-zone">${zoneOpts(ap.zone)}</select></div>
+    <div class="field"><label>Включена</label>
+      <select id="wa-en"><option value="1" ${ap.enabled ? "selected" : ""}>да</option>
+      <option value="0" ${!ap.enabled ? "selected" : ""}>нет</option></select></div>
+  </div>
+  <div class="form-actions">
+    <button class="btn" onclick="closeModal()">Отмена</button>
+    <button class="btn primary" onclick="saveAp(${isNew ? "null" : ap.id})">Сохранить</button>
+  </div>`);
+};
+window.saveAp = async function (id) {
+  const body = {
+    ssid: $("#wa-ssid").value.trim(), iface: $("#wa-iface").value.trim(),
+    pass: $("#wa-pass").value, channel: parseInt($("#wa-ch").value, 10) || 6,
+    country: $("#wa-country").value.trim().toUpperCase(), zone: $("#wa-zone").value,
+    enabled: $("#wa-en").value === "1",
+  };
+  if (!body.ssid || !body.iface) return toast("SSID и интерфейс обязательны", "err");
+  try {
+    await api(id ? "PUT" : "POST", id ? `/api/wlan/aps/${id}` : "/api/wlan/aps", body);
+    closeModal(); setDirty(true); toast("Сохранено — «Применить» запустит hostapd", "ok"); render();
+  } catch (e) { toast(e.message, "err"); }
+};
+window.toggleAp = async function (id, on) {
+  try { await api("POST", `/api/wlan/aps/${id}/toggle`, { enabled: on }); setDirty(true); render(); }
+  catch (e) { toast(e.message, "err"); render(); }
+};
+window.delAp = async function (id) {
+  if (!confirm("Удалить точку доступа?")) return;
+  try { await api("DELETE", `/api/wlan/aps/${id}`); setDirty(true); render(); }
+  catch (e) { toast(e.message, "err"); }
+};
+window.applyAll = async function () {
+  const btn = $("#btn-apply");
+  btn.click();
+};
+
+/* ===== guide (полный гайд по настройкам) ===== */
+async function renderGuide(c) {
+  c.innerHTML = `
+  <div class="section-note">📖 Полное руководство по настройке FWGate — от первого запуска
+  до продвинутых функций. Разделы соответствуют пунктам меню слева.</div>
+
+  <div class="card" style="margin-bottom:16px">
+    <h3>1. Первый запуск</h3>
+    <ol style="padding-left:20px;line-height:1.8">
+      <li><b>Установка:</b> <span class="mono">curl -fsSL https://raw.githubusercontent.com/zigorminsk-debug/firewall/main/install.sh | sudo bash</span></li>
+      <li>Откройте <span class="mono">http://&lt;ip&gt;:8080</span>, логин <b>admin</b>,
+        пароль — в <span class="mono">/opt/fwgate/data/initial-credentials.txt</span> (выводится при установке).</li>
+      <li>Сразу <b>смените пароль</b>:⚙ Настройки → Смена пароля.</li>
+      <li>Назначьте интерфейсы зонам: ⚙ Настройки → Сетевые зоны
+        (например <span class="mono">wan=eth0, lan=eth1</span>) и нажмите <b>✅ Применить</b> вверху.</li>
+    </ol>
+  </div>
+
+  <div class="card" style="margin-bottom:16px">
+    <h3>2. Политики фильтрации</h3>
+    <ol style="padding-left:20px;line-height:1.8">
+      <li>🧱 Политики → <b>＋ Новое правило</b>: зона-источник → зона-назначение, адреса/CIDR,
+        протокол, порты (напр. <span class="mono">80,443</span> или <span class="mono">1000-2000</span>).</li>
+      <li>Действие <b>accept</b> — разрешить, <b>drop</b> — заблокировать. Порядок правил — как
+        в очереди: работают сверху вниз, двигайте ▲▼.</li>
+      <li><b>NAT:</b> <i>masquerade</i> — общий выход в интернет; <i>snat</i> — фиксированный
+        исходящий IP; <i>dnat</i> — порт-форвардинг: внешний адрес:порт → внутренний хост.</li>
+      <li>Default-политика — <b>drop</b>. Белый список (Защита) имеет приоритет над правилами.</li>
+      <li>Не забудьте <b>✅ Применить</b> — изменения вступают в силу только после apply.</li>
+    </ol>
+  </div>
+
+  <div class="card" style="margin-bottom:16px">
+    <h3>3. Трафик и QoS</h3>
+    <ol style="padding-left:20px;line-height:1.8">
+      <li>🚦 Трафик → <b>＋ Новая очередь</b>: интерфейс + цель (IP/CIDR клиента).</li>
+      <li><b>Rate</b> — гарантированная полоса, <b>Ceil</b> — максимум при свободном канале,
+        <b>Prio</b> — приоритет (1 — высший, голос/SSH; 3 — обычный; 7 — фоновый).</li>
+      <li>Пример: офису — rate 20000 / ceil 100000 на <span class="mono">eth1</span>;
+        заблокировать торренты — очередь rate 100 / ceil 200 на их подсеть.</li>
+      <li>Применить — дерево tc-HTB пересобирается атомарно.</li>
+    </ol>
+  </div>
+
+  <div class="card" style="margin-bottom:16px">
+    <h3>4. Защита от брутфорса и списки</h3>
+    <ol style="padding-left:20px;line-height:1.8">
+      <li>🚧 Защита: задайте пороги — попыток входа в GUI за окно, попыток SSH за окно,
+        время бана (TTL). Авто-бан включён по умолчанию.</li>
+      <li>Движок следит за <span class="mono">/var/log/auth.log</span>, journalctl и попытками
+        входа в сам GUI; при достижении порога IP уходит в nft-набор blacklist с TTL.</li>
+      <li><b>Whitelist</b> (IP или CIDR) — никогда не банится, всегда проходит: добавьте
+        свои рабочие сети и VPN-пул.</li>
+      <li>Ручной бан/разбан — прямо в таблице чёрного списка. История — 📜 Журнал (тип ban/unban).</li>
+    </ol>
+  </div>
+
+  <div class="card" style="margin-bottom:16px">
+    <h3>5. VPN-сервер WireGuard</h3>
+    <ol style="padding-left:20px;line-height:1.8">
+      <li>⚙ Настройки → VPN: порт (51820), пул адресов (<span class="mono">10.99.0.1/24</span>),
+        <b>Endpoint</b> — ваш публичный IP/домен:8080-не нужен, только IP:порт.</li>
+      <li>🔐 VPN → <b>＋ Новый клиент</b>: имя, IP (или авто из пула). Ключи генерируются сами.</li>
+      <li>Выдача: <b>⬇ conf</b> — скачать конфиг, <b>QR</b> — отсканировать телефоном в
+        приложении WireGuard. Handshake/RX/TX видны в таблице.</li>
+      <li>Примените конфиг сервера кнопкой <b>⚙ Применить конфиг WG</b>.</li>
+      <li>Важно: включите зону <span class="mono">vpn</span> (wg интерфейс) в настройках зон,
+        чтобы VPN-клиенты проходили по политикам.</li>
+    </ol>
+  </div>
+
+  <div class="card" style="margin-bottom:16px">
+    <h3>6. Подключение к провайдеру (PPPoE)</h3>
+    <ol style="padding-left:20px;line-height:1.8">
+      <li>🌐 Интернет: WAN-интерфейс (напр. <span class="mono">eth0</span>), логин/пароль
+        провайдера, MTU 1492. <b>▶ Connect</b> поднимает pppd с автореконнектом (persist).</li>
+      <li>Статус online/offline и IP видны в карточках; события — 📜 Журнал (тип isp).</li>
+      <li>Не работает? Проверьте, что интерфейс в зоне <b>wan</b> и masquerade включён.</li>
+    </ol>
+  </div>
+
+  <div class="card" style="margin-bottom:16px">
+    <h3>7. Резервирование провайдеров (failover/failback)</h3>
+    <ol style="padding-left:20px;line-height:1.8">
+      <li>🔀 Резервирование → <b>＋ Канал</b>: основной (eth0/ppp0, приоритет 0) и резервный
+        (4G-модем/второй провайдер, приоритет 50).</li>
+      <li>Включите мониторинг: пинг идёт <b>через интерфейс канала</b> — ловит не только обрыв
+        кабеля, но и «мёртвый» канал провайдера при link-up.</li>
+      <li>При ${"«"}неудач подряд → переключение маршрута; когда основной снова отвечает
+        → <b>авто-возврат</b>. Пороги и интервал — в карточке «Параметры мониторинга».</li>
+      <li>Ручное переключение — кнопка <b>→ этот</b> у канала.</li>
+    </ol>
+  </div>
+
+  <div class="card" style="margin-bottom:16px">
+    <h3>8. Wi-Fi точки доступа (множественные AP)</h3>
+    <ol style="padding-left:20px;line-height:1.8">
+      <li>📶 Wi-Fi: укажите адаптеры (<span class="mono">wlan0</span>, <span class="mono">wlan1</span>…),
+        SSID, канал, пароль WPA2 (8–63 симв.), зону (lan).</li>
+      <li>Один адаптер — один AP; для нескольких SSID используйте разные адаптеры или
+        создайте AP на каждом (виртуальные интерфейсы поддерживаются драйвером).</li>
+      <li><b>✅ Применить</b> записывает конфиги hostapd и запускает точки; клиенты Wi-Fi
+        автоматически получают политики зоны lan.</li>
+      <li>Нужен пакет <span class="mono">hostapd</span> и режим AP в драйвере
+        (проверка: <span class="mono">iw list | grep "AP"</span>).</li>
+    </ol>
+  </div>
+
+  <div class="card" style="margin-bottom:16px">
+    <h3>9. Журнал и мониторинг</h3>
+    <ol style="padding-left:20px;line-height:1.8">
+      <li>📜 Журнал: фильтры по типам (ban, failover, vpn, isp, login…), экспорт CSV.</li>
+      <li>Дашборд обновляется каждые 5 сек: CPU/RAM, график трафика по интерфейсам,
+        состояние интернета, VPN и банов.</li>
+    </ol>
+  </div>
+
+  <div class="card" style="margin-bottom:16px">
+    <h3>10. Обновление с GitHub</h3>
+    <ol style="padding-left:20px;line-height:1.8">
+      <li>⚙ Настройки → Обновление: авто-проверка новых релизов GitHub каждые 6 ч;
+        при установке через скрипт — авто-обновление и перезапуск сервиса.</li>
+      <li>Каждая удачная сборка CI получает номер (тег <span class="mono">vX.Y.Z-N</span>);
+        текущая версия и build — в блоке «О системе».</li>
+      <li>Ручная проверка — кнопка «Проверить сейчас» в настройках.</li>
+    </ol>
+  </div>
+
+  <div class="card">
+    <h3>11. Чек-лист безопасности после настройки</h3>
+    <ol style="padding-left:20px;line-height:1.8">
+      <li>☑ Сменён пароль admin; GUI доступен только из зон lan/vpn (mgmt-порты).</li>
+      <li>☑ Whitelist управляющих сетей; пороги анти-брутфорса настроены.</li>
+      <li>☑ Лишние порты закрыты (default drop); логирование включено на ключевых правилах.</li>
+      <li>☑ HTTPS/TLS перед GUI (nginx/caddy reverse proxy) при доступе извне.</li>
+      <li>☑ Резервный канал провайдера и авто-обновление включены.</li>
+      <li>☑ Минимальное железо и рекомендации — в DESIGN.md репозитория.</li>
+    </ol>
+  </div>`;
+}
+
+async function renderLogs(c) {
+  const kind = STATE.logKind || "";
+  const d = await api("GET", `/api/events?limit=200${kind ? "&kind=" + kind : ""}`);
+  const kinds = ["", "ban", "unban", "vpn", "isp", "login", "system", "wlan", "failover", "update"];
+  const rows = d.events.map(e => `<tr>
+    <td class="mono muted" style="white-space:nowrap">${fmtTime(e.ts)}</td>
+    <td><span class="pill ${e.kind === "ban" ? "drop" : e.kind === "unban" ? "accept" : "nat"}">${esc(e.kind)}</span></td>
+    <td class="mono muted">${esc(e.src_ip || "")}</td>
+    <td>${esc(e.message)}</td></tr>`).join("");
+  c.innerHTML = `
+  <div class="toolbar">
+    <span>Фильтр:</span>
+    ${kinds.map(k => `<button class="btn small ${STATE.logKind === k ? "primary" : ""}"
+      onclick="setLogKind('${k}')">${k || "все"}</button>`).join("")}
+    <span class="spacer"></span>
+    <button class="btn small" onclick="exportCsv()">⬇ CSV</button>
+  </div>
+  <div class="card" style="padding:6px 10px">
+    <table><thead><tr><th>Время</th><th>Тип</th><th>IP</th><th>Сообщение</th></tr></thead>
+      <tbody>${rows || `<tr><td colspan="4" class="empty">событий нет</td></tr>`}</tbody></table></div>`;
+}
+window.setLogKind = function (k) { STATE.logKind = k; render(); };
+window.exportCsv = function () {
+  const rows = [["ts", "kind", "ip", "message"]];
+  // simple client-side export from current view
+  $$("tbody tr").forEach(tr => {
+    const td = [...tr.children].map(x => `"${x.textContent.replace(/"/g, '""')}"`);
+    if (td.length === 4) rows.push(td);
+  });
+  const blob = new Blob([rows.map(r => r.join(",")).join("\n")], { type: "text/csv" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "fwgate-events.csv";
+  a.click();
+};
+
+/* ===== settings ===== */
+async function renderSettings(c) {
+  const s = await api("GET", "/api/settings");
+  STATE.settings = s;
+  const st = STATE.status || await api("GET", "/api/status");
+  const ifaces = (st.interfaces || []).map(i => i.name);
+  const zoneBlock = (z) => `
+    <div class="field"><label>Зона <b>${z}</b> — интерфейсы (через запятую)</label>
+      <input id="z-${z}" value="${esc((s.zones[z] || []).join(", "))}" placeholder="${z === "wan" ? "eth0" : "eth1"}"></div>`;
+  c.innerHTML = `
+  <div class="grid c2">
+    <div class="card"><h3>Сетевые зоны</h3>
+      <div class="form-grid">
+        ${zoneBlock("wan")}${zoneBlock("lan")}${zoneBlock("vpn")}
+        <div class="field full"><label>Masquerade (NAT) на WAN</label>
+          <select id="s-masq"><option value="1" ${s.wan.masquerade ? "selected" : ""}>включён</option>
+          <option value="0" ${!s.wan.masquerade ? "selected" : ""}>выключен</option></select></div>
+      </div>
+      <div class="form-actions"><button class="btn primary" onclick="saveZones()">Сохранить зоны</button></div>
+      <div class="stat-sub">Доступные интерфейсы: ${ifaces.join(", ") || "—"}</div>
+    </div>
+    <div class="card"><h3>Управление (доступ к GUI/SSH)</h3>
+      <div class="form-grid">
+        <div class="field"><label>Зоны доступа</label>
+          <input id="m-zones" value="${esc((s.mgmt.zones || []).join(", "))}" placeholder="lan, vpn"></div>
+        <div class="field"><label>Порты</label>
+          <input id="m-ports" value="${esc((s.mgmt.ports || []).join(", "))}" placeholder="22, 8080"></div>
+      </div>
+      <div class="form-actions"><button class="btn primary" onclick="saveMgmt()">Сохранить</button></div>
+      <div class="stat-sub">Порты GUI/SSH открываются только из этих зон. Белый список — приоритет.</div>
+    </div>
+    <div class="card"><h3>VPN-сервер (WireGuard)</h3>
+      <div class="form-grid">
+        <div class="field"><label>Порт</label><input id="w-port" type="number" value="${s.wg.port}"></div>
+        <div class="field"><label>Пул адресов</label><input id="w-addr" value="${esc(s.wg.addr)}"></div>
+        <div class="field full"><label>Endpoint (ваш публичный IP/домен для клиентов)</label>
+          <input id="w-endp" value="${esc(s.wg.endpoint || "")}" placeholder="vpn.example.com или 1.2.3.4"></div>
+        <div class="field"><label>DNS клиентов</label><input id="w-dns" value="${esc(s.wg.dns)}"></div>
+        <div class="field"><label>Включён</label>
+          <select id="w-en"><option value="1" ${s.wg.enabled ? "selected" : ""}>да</option>
+          <option value="0" ${!s.wg.enabled ? "selected" : ""}>нет</option></select></div>
+      </div>
+      <div class="form-actions"><button class="btn primary" onclick="saveWg()">Сохранить WG</button></div>
+    </div>
+    <div class="card"><h3>Смена пароля администратора</h3>
+      <div class="form-grid">
+        <div class="field full"><label>Текущий пароль</label><input id="pw-old" type="password"></div>
+        <div class="field full"><label>Новый пароль (≥6 симв.)</label><input id="pw-new" type="password"></div>
+      </div>
+      <div class="form-actions"><button class="btn primary" onclick="changePw()">Сменить пароль</button></div>
+    </div>
+    <div class="card"><h3>Сгенерированный nftables-правила</h3>
+      <div class="stat-sub" style="margin-bottom:8px">Режим: <b>${s.nft_mode}</b> · применяется кнопкой «Применить»</div>
+      <button class="btn" onclick="showRuleset()">Показать ruleset…</button></div>
+    <div class="card"><h3>Обновление с GitHub</h3>
+      <div class="kv" style="margin-bottom:10px">
+        <dt>Версия</dt><dd><b>${esc(st.version)}</b> · build ${esc(st.build || "dev")}</dd>
+        <dt>Репозиторий</dt><dd class="mono">zigorminsk-debug/firewall</dd>
+        <dt>Авто-проверка</dt><dd><label class="tgl"><input type="checkbox" id="upd-auto"
+          ${(s.update ? s.update.auto !== false : true) ? "checked" : ""}
+          onchange="updAuto(this.checked)"><i></i></label></dd>
+      </div>
+      <div id="upd-box" class="stat-sub">Проверка обновлений…</div>
+      <div style="display:flex;gap:8px;margin-top:10px">
+        <button class="btn small" onclick="updCheck()">🔍 Проверить сейчас</button>
+        <button class="btn small primary hidden" id="upd-run" onclick="updRun()">⬇ Обновить</button>
+      </div>
+    </div>
+    <div class="card"><h3>О системе</h3>
+      <div class="kv">
+        <dt>Хост</dt><dd>${esc(st.hostname)}</dd>
+        <dt>Ядро</dt><dd>${esc(st.kernel)}</dd>
+        <dt>Платформа</dt><dd>${esc(st.platform)}</dd>
+        <dt>Версия FWGate</dt><dd>${esc(st.version)}</dd>
+        <dt>Движки</dt><dd>nft=${st.nft_mode} · wg=${st.wg.mode} · ppp=${st.isp.mode}</dd>
+      </div></div>
+  </div>`;
+}
+window.saveZones = async function () {
+  const zones = {
+    wan: $("#z-wan").value.split(",").map(x => x.trim()).filter(Boolean),
+    lan: $("#z-lan").value.split(",").map(x => x.trim()).filter(Boolean),
+    vpn: $("#z-vpn").value.split(",").map(x => x.trim()).filter(Boolean),
+  };
+  try { await api("PUT", "/api/settings", { zones, wan: { masquerade: $("#s-masq").value === "1" } });
+    setDirty(true); toast("Зоны сохранены", "ok"); }
+  catch (e) { toast(e.message, "err"); }
+};
+window.saveMgmt = async function () {
+  const mgmt = {
+    zones: $("#m-zones").value.split(",").map(x => x.trim()).filter(Boolean),
+    ports: $("#m-ports").value.split(",").map(x => parseInt(x.trim(), 10)).filter(n => !isNaN(n)),
+  };
+  try { await api("PUT", "/api/settings", { mgmt }); setDirty(true); toast("Сохранено", "ok"); }
+  catch (e) { toast(e.message, "err"); }
+};
+window.saveWg = async function () {
+  const wg = {
+    port: parseInt($("#w-port").value, 10) || 51820,
+    addr: $("#w-addr").value.trim(), endpoint: $("#w-endp").value.trim(),
+    dns: $("#w-dns").value.trim(), enabled: $("#w-en").value === "1",
+  };
+  try { await api("PUT", "/api/settings", { wg }); setDirty(true); toast("WG сохранён", "ok"); }
+  catch (e) { toast(e.message, "err"); }
+};
+window.changePw = async function () {
+  try {
+    await api("POST", "/api/password", { old: $("#pw-old").value, new: $("#pw-new").value });
+    toast("Пароль изменён", "ok");
+    $("#pw-old").value = $("#pw-new").value = "";
+  } catch (e) { toast(e.message, "err"); }
+};
+window.showRuleset = async function () {
+  const r = await api("GET", "/api/ruleset");
+  openModal(`nftables ruleset (${r.mode})`, `<pre class="code">${esc(r.ruleset)}</pre>
+    <div class="form-actions"><button class="btn" onclick="closeModal()">Закрыть</button></div>`);
+};
+
+/* ----- self-update ----- */
+window.updCheck = async function () {
+  const box = $("#upd-box");
+  box.textContent = "Проверяю GitHub…";
+  try {
+    const r = await api("GET", "/api/update");
+    if (r.error) { box.innerHTML = `<span style="color:var(--danger)">Ошибка: ${esc(r.error)}</span>`; return; }
+    if (r.update) {
+      box.innerHTML = `<span class="badge warn">доступна ${esc(r.version)} (build ${r.build})</span>
+        <div class="stat-sub">текущая: ${esc(r.local_version)}-${esc(r.local_build)} ·
+        опубликовано ${esc((r.published || "").slice(0, 10))}</div>
+        ${r.notes ? `<details style="margin-top:6px"><summary class="muted">что нового</summary>
+          <div class="stat-sub" style="white-space:pre-wrap">${esc(r.notes.slice(0, 600))}</div></details>` : ""}`;
+      $("#upd-run").classList.toggle("hidden", !r.service);
+      if (!r.service) box.innerHTML += `<div class="stat-sub">Авто-установка доступна только для
+        системной установки (systemctl). Обновите вручную: git pull.</div>`;
+    } else {
+      box.innerHTML = `<span class="badge ok">уже последняя версия</span>
+        <div class="stat-sub">${esc(r.local_version)}-${esc(r.local_build)} · release ${esc(r.tag || "—")}</div>`;
+      $("#upd-run").classList.add("hidden");
+    }
+  } catch (e) { box.innerHTML = `<span style="color:var(--danger)">${esc(e.message)}</span>`; }
+};
+window.updRun = async function () {
+  if (!confirm("Обновить FWGate до новой версии и перезапустить сервис?")) return;
+  const btn = $("#upd-run");
+  btn.disabled = true; btn.textContent = "⏳ Обновляю…";
+  try {
+    const r = await api("POST", "/api/update/run", {});
+    toast(r.restarted ? `Обновлено до ${r.tag}, сервис перезапущен`
+                      : `Обновлено до ${r.tag} — перезапустите сервис`, "ok");
+    setTimeout(() => location.reload(), 2500);
+  } catch (e) { toast(e.message, "err"); }
+  finally { btn.disabled = false; btn.textContent = "⬇ Обновить"; }
+};
+window.updAuto = async function (on) {
+  try { await api("PUT", "/api/update/settings", { auto: on }); toast("Сохранено", "ok"); }
+  catch (e) { toast(e.message, "err"); }
+};
+
+/* ---------- boot ---------- */
+async function boot() {
+  try {
+    await api("GET", "/api/status");
+  } catch (e) {
+    showLogin();
+    return;
+  }
+  showApp();
+  const startPage = TITLES[location.hash.slice(1)] ? location.hash.slice(1) : "dashboard";
+  nav(startPage);
+  setInterval(() => { if (!$("#app-view").classList.contains("hidden")) render(); }, 5000);
+}
+boot();
