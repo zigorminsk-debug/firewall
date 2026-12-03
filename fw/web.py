@@ -14,10 +14,20 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from . import config, nft, pppoe, protect, system, traffic, wg
+from . import config, failover, nft, pppoe, protect, system, traffic, update, wg, wlan
 from .store import Store
 
 STATIC_DIR = Path(__file__).parent / "static"
+
+
+def os_service_installed() -> bool:
+    """True when FWGate runs as the systemd service (production install)."""
+    import os
+    import shutil
+    if os.environ.get("FWGATE_NO_AUTORESTART"):
+        return False
+    return (os.geteuid() == 0 and shutil.which("systemctl") is not None
+            and Path("/etc/systemd/system/fwgate.service").exists())
 
 SESSIONS: dict[str, dict] = {}  # token -> {user, ts}
 _sess_lock = threading.Lock()
@@ -48,14 +58,20 @@ class App:
             on_ban=lambda ip: self.nft.ban_ip(ip),
             on_unban=lambda ip: self.nft.unban_ip(ip),
         )
+        self.wlan = wlan.WlanManager(self.store, on_change=self.mark_dirty)
+        self.fo = failover.FailoverManager(self.store)
+        self.update_info: dict = {}   # cached GitHub release check
         self.dirty = False  # config changed since last apply
         self._lock = threading.Lock()
 
     # ---------- lifecycle ----------
     def start_background(self) -> None:
         self.protect.start()
+        self.fo.start()
         t = threading.Thread(target=self._poll_loop, daemon=True, name="fwgate-poll")
         t.start()
+        t2 = threading.Thread(target=self._update_loop, daemon=True, name="fwgate-update")
+        t2.start()
 
     def _poll_loop(self) -> None:
         while True:
@@ -77,9 +93,38 @@ class App:
         results["nft"] = self.nft.apply()
         results["tc"] = self.tc.apply()
         results["wg"] = self.vpnm.apply()
+        results["wlan"] = self.wlan.apply()
         with self._lock:
             self.dirty = False
         return results
+
+    # ---------- self-update ----------
+    def _update_loop(self) -> None:
+        """Periodically check GitHub for a newer release (auto-update)."""
+        while True:
+            try:
+                cfg = self.store.get_setting("update") or {}
+                if cfg.get("auto", True):
+                    info = update.check_latest()
+                    had = bool(self.update_info.get("update"))
+                    self.update_info = info
+                    if info.get("update") and not had:
+                        self.store.event(
+                            "update",
+                            f"Доступна версия {info['version']} (build {info['build']}) — "
+                            f"текущая {info['local_version']}-{info['local_build']}")
+                        # auto-apply in live (installed) mode
+                        if os_service_installed():
+                            res = update.update()
+                            if res.get("ok"):
+                                self.store.event("update",
+                                                 f"Авто-обновление до {res.get('tag')} выполнено"
+                                                 + (" (сервис перезапущен)" if res.get("restarted")
+                                                    else " (перезапустите сервис)"))
+            except Exception as e:  # noqa: BLE001
+                self.update_info = {"error": str(e)}
+            hours = max(1, int((self.store.get_setting("update") or {}).get("check_hours", 6)))
+            time.sleep(hours * 3600)
 
 
 APP = App()
@@ -259,6 +304,10 @@ def api_status(h: Handler, m: re.Match, q: dict) -> None:
     st["isp"] = APP.isp.status()
     st["protect"] = APP.protect.stats()
     st["version"] = config.APP_VERSION
+    st["build"] = config.BUILD
+    st["update"] = ({k: APP.update_info.get(k) for k in
+                     ("update", "version", "build", "tag", "notes")}
+                    if APP.update_info else {})
     h._json(st)
 
 
@@ -546,6 +595,122 @@ def api_events(h: Handler, m: re.Match, q: dict) -> None:
     limit = min(int(q.get("limit", 100)), 500)
     kind = q.get("kind", "")
     h._json({"events": APP.store.list_events(limit=limit, kind=kind)})
+
+
+# ----- wlan (multiple APs) -----
+@route("GET", r"/api/wlan")
+def api_wlan(h: Handler, m: re.Match, q: dict) -> None:
+    st = APP.wlan.status()
+    # available wireless adapters
+    import os as _os
+    phys = []
+    sysnet = "/sys/class/net"
+    if _os.path.isdir(sysnet):
+        for name in sorted(_os.listdir(sysnet)):
+            if _os.path.exists(f"{sysnet}/{name}/wireless"):
+                phys.append(name)
+    st["adapters"] = phys
+    h._json(st)
+
+
+@route("POST", r"/api/wlan/aps")
+def api_wlan_add(h: Handler, m: re.Match, q: dict) -> None:
+    try:
+        ap = APP.wlan.add_ap(h._body())
+    except ValueError as e:
+        return h._err(str(e))
+    h._json({"ok": True, "ap": ap, "dirty": APP.dirty})
+
+
+@route("PUT", r"/api/wlan/aps/(?P<aid>\d+)")
+def api_wlan_upd(h: Handler, m: re.Match, q: dict) -> None:
+    try:
+        ap = APP.wlan.update_ap(int(m.group("aid")), h._body())
+    except ValueError as e:
+        return h._err(str(e))
+    h._json({"ok": True, "ap": ap, "dirty": APP.dirty})
+
+
+@route("POST", r"/api/wlan/aps/(?P<aid>\d+)/toggle")
+def api_wlan_toggle(h: Handler, m: re.Match, q: dict) -> None:
+    on = bool(h._body().get("enabled", True))
+    try:
+        ap = APP.wlan.set_enabled(int(m.group("aid")), on)
+    except ValueError as e:
+        return h._err(str(e))
+    h._json({"ok": True, "ap": ap, "dirty": APP.dirty})
+
+
+@route("DELETE", r"/api/wlan/aps/(?P<aid>\d+)")
+def api_wlan_del(h: Handler, m: re.Match, q: dict) -> None:
+    try:
+        APP.wlan.remove_ap(int(m.group("aid")))
+    except ValueError as e:
+        return h._err(str(e))
+    h._json({"ok": True, "dirty": APP.dirty})
+
+
+# ----- failover (provider redundancy) -----
+@route("GET", r"/api/failover")
+def api_failover(h: Handler, m: re.Match, q: dict) -> None:
+    h._json(APP.fo.status())
+
+
+@route("PUT", r"/api/failover")
+def api_failover_put(h: Handler, m: re.Match, q: dict) -> None:
+    cfg = APP.fo.configure(h._body())
+    h._json({"ok": True, "config": cfg})
+
+
+@route("POST", r"/api/failover/check")
+def api_failover_check(h: Handler, m: re.Match, q: dict) -> None:
+    h._json(APP.fo.check_once())
+
+
+@route("POST", r"/api/failover/switch")
+def api_failover_switch(h: Handler, m: re.Match, q: dict) -> None:
+    iface = str(h._body().get("iface", "")).strip()
+    try:
+        APP.fo.force_switch(iface)
+    except ValueError as e:
+        return h._err(str(e))
+    except Exception as e:  # noqa: BLE001
+        return h._err(f"route error: {e}", 500)
+    h._json(APP.fo.status())
+
+
+# ----- self-update -----
+@route("GET", r"/api/update")
+def api_update(h: Handler, m: re.Match, q: dict) -> None:
+    info = APP.update_info or update.check_latest()
+    APP.update_info = info
+    h._json({
+        **info,
+        "local_version": config.APP_VERSION,
+        "local_build": config.BUILD,
+        "auto": bool((APP.store.get_setting("update") or {}).get("auto", True)),
+        "service": os_service_installed(),
+    })
+
+
+@route("POST", r"/api/update/run")
+def api_update_run(h: Handler, m: re.Match, q: dict) -> None:
+    res = update.update()
+    APP.store.event("update", f"Manual update: {res.get('tag', '?')} "
+                              f"{'ok' if res.get('ok') else 'failed: ' + str(res.get('error', ''))}")
+    h._json(res, 200 if res.get("ok") else 500)
+
+
+@route("PUT", r"/api/update/settings")
+def api_update_settings(h: Handler, m: re.Match, q: dict) -> None:
+    body = h._body()
+    patch = {}
+    if "auto" in body:
+        patch["auto"] = bool(body["auto"])
+    if "check_hours" in body:
+        patch["check_hours"] = max(1, int(body["check_hours"]))
+    APP.store.set_setting("update", {**(APP.store.get_setting("update") or {}), **patch})
+    h._json({"ok": True})
 
 
 def serve(host: str = config.HTTP_HOST, port: int = config.HTTP_PORT) -> ThreadingHTTPServer:

@@ -1,13 +1,31 @@
 """Global configuration and paths for FWGate."""
 from __future__ import annotations
 
+import json
 import os
 import pathlib
 
 APP_NAME = "FWGate"
-APP_VERSION = "0.1.0"
+APP_VERSION = "0.2.0"
 HTTP_PORT = int(os.environ.get("FWGATE_PORT", "8080"))
 HTTP_HOST = os.environ.get("FWGATE_HOST", "0.0.0.0")
+
+# GitHub repo used for release checks / self-update
+GITHUB_REPO = os.environ.get("FWGATE_REPO", "zigorminsk-debug/firewall")
+
+# Build number is stamped by CI into fw/build_info.json ("dev" locally)
+def _load_build() -> str:
+    env = os.environ.get("FWGATE_BUILD")
+    if env:
+        return env
+    info = pathlib.Path(__file__).parent / "build_info.json"
+    try:
+        return str(json.loads(info.read_text()).get("build", "dev"))
+    except Exception:  # noqa: BLE001
+        return "dev"
+
+
+BUILD = _load_build()
 
 # Data directory: SQLite DB, generated files, credentials note.
 DATA_DIR = pathlib.Path(os.environ.get("FWGATE_DATA") or (pathlib.Path(__file__).resolve().parent.parent / "data"))
@@ -18,11 +36,12 @@ NFT_SET_BLACKLIST = "blacklist"
 WG_CONF_PATH = pathlib.Path(os.environ.get("FWGATE_WG_CONF", "/etc/wireguard/wg0.conf"))
 PPPD_PEER_DIR = pathlib.Path(os.environ.get("FWGATE_PPP_DIR", "/etc/ppp/peers"))
 PPPD_SECRETS = pathlib.Path(os.environ.get("FWGATE_PPP_SECRETS", "/etc/ppp/chap-secrets"))
+HOSTAPD_DIR = pathlib.Path(os.environ.get("FWGATE_HOSTAPD_DIR", "/etc/hostapd"))
 
 SESSION_TTL = 12 * 3600  # seconds
 
 DEFAULT_SETTINGS: dict = {
-    # zone -> list of interfaces
+    # zone -> list of interfaces (WLAN AP interfaces are managed in "wlan")
     "zones": {"wan": [], "lan": [], "vpn": []},
     # local services reachable from mgmt zones (GUI, SSH)
     "mgmt": {"ports": [22, 8080], "zones": ["lan", "vpn"]},
@@ -42,6 +61,22 @@ DEFAULT_SETTINGS: dict = {
         "ssh_fail": 5, "ssh_window": 600,   # log patterns per window
         "ban_minutes": 60,
     },
+    # WLAN access points (hostapd): many APs on many adapters
+    # ap = {id, iface, ssid, pass, channel, band(g|a), zone, country, enabled}
+    "wlan": {"aps": []},
+    # WAN failover / failback with ping health-check
+    # channel = {name, iface, gateway, priority}
+    "failover": {
+        "enabled": False,
+        "interval": 10,          # seconds between check cycles
+        "fail_threshold": 3,     # consecutive failures -> switch
+        "recover_threshold": 3,  # consecutive successes of primary -> failback
+        "ping_targets": ["1.1.1.1", "8.8.8.8"],
+        "channels": [],
+        "active": "",            # iface of the currently active channel
+    },
+    # self-update from GitHub Releases
+    "update": {"auto": True, "check_hours": 6},
 }
 
 

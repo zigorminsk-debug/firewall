@@ -1,4 +1,4 @@
-"""Traffic management: tc HTB queues (MikroTik simple-queue style)."""
+"""Traffic management: tc HTB queues (simple-queue style)."""
 from __future__ import annotations
 
 import shutil

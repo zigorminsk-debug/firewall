@@ -1,0 +1,84 @@
+name: build
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Run unit tests
+        run: python3 -m unittest discover -s tests -v
+
+  release:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Compose build metadata
+        id: meta
+        run: |
+          VERSION=$(python3 -c "from fw.config import APP_VERSION; print(APP_VERSION)")
+          BUILD=${{ github.run_number }}
+          TAG="v${VERSION}-${BUILD}"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "build=$BUILD" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          VERSION="$VERSION" BUILD="$BUILD" TAG="$TAG" python3 - <<'PY'
+          import json, datetime, os
+          info = {
+            "version": os.environ["VERSION"],
+            "build": os.environ["BUILD"],
+            "tag": os.environ["TAG"],
+            "sha": os.environ["GITHUB_SHA"],
+            "date": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+          }
+          open("fw/build_info.json", "w").write(json.dumps(info, indent=2) + "\n")
+          print(info)
+          PY
+
+      - name: Package release tarball
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          STAGE="fwgate-${TAG}"
+          mkdir -p "$STAGE"
+          cp -r fw "$STAGE/fw"
+          find "$STAGE" -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null || true
+          find "$STAGE" -name '*.pyc' -delete
+          cp install.sh README.md DESIGN.md LICENSE "$STAGE/"
+          tar -czf "fwgate-${TAG}.tar.gz" "$STAGE"
+          sha256sum "fwgate-${TAG}.tar.gz" > "fwgate-${TAG}.sha256"
+          ls -la fwgate-*
+
+      - name: Create GitHub Release (numbered build)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          VERSION="${{ steps.meta.outputs.version }}"
+          BUILD="${{ steps.meta.outputs.build }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists — uploading assets"
+            gh release upload "$TAG" "fwgate-${TAG}.tar.gz" "fwgate-${TAG}.sha256" --clobber
+          else
+            NOTES="FWGate ${VERSION} — build #${BUILD}
+          
+          Commit: ${GITHUB_SHA}
+          Instal: \`curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/install.sh | sudo bash\`"
+            gh release create "$TAG" "fwgate-${TAG}.tar.gz" "fwgate-${TAG}.sha256" \
+              --title "FWGate ${VERSION} (build #${BUILD})" \
+              --notes "$NOTES"
+          fi
+          echo "Released $TAG"

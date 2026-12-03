@@ -1,4 +1,4 @@
-"""WireGuard VPN server management (MikroTik-like peer management).
+"""WireGuard VPN server management (peer management).
 
 Key generation uses pure-python X25519 (RFC 7748) so wireguard-tools is
 optional for creating keys; applying config prefers `wg`/`wg-quick`.

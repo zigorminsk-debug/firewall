@@ -173,6 +173,133 @@ class TestVpn(unittest.TestCase):
         self.assertNotEqual(ip, "10.99.0.2")
 
 
+class TestFailover(unittest.TestCase):
+    def setUp(self) -> None:
+        from fw import failover as fo_mod
+        self.db_path = os.path.join(_TMP, f"t5-{self._testMethodName}.db")
+        self.store = Store(path=self.db_path)
+        self.switches: list[tuple[str, str]] = []
+        self.fo = fo_mod.FailoverManager(
+            self.store,
+            pinger=lambda iface, target: True,   # overridden per-test
+            route_setter=lambda iface, gw: self.switches.append((iface, gw)),
+        )
+        self.fo.configure({
+            "enabled": True, "interval": 3, "fail_threshold": 2,
+            "recover_threshold": 2, "ping_targets": ["1.1.1.1"],
+            "channels": [
+                {"name": "primary", "iface": "eth0", "gateway": "10.0.0.1", "priority": 0},
+                {"name": "backup", "iface": "eth1", "gateway": "192.168.1.1", "priority": 50},
+            ],
+        })
+
+    def test_failover_on_ping_loss(self):
+        # primary dies, backup alive
+        state = {"eth0": True, "eth1": True}
+        self.fo._pinger = lambda iface, t: state[iface]
+        st = self.fo.check_once()
+        self.assertEqual(st["active"], "eth0")
+        state["eth0"] = False
+        self.fo.check_once()          # 1 failure — no switch yet (threshold 2)
+        self.assertEqual(self.fo.status()["active"], "eth0")
+        self.fo.check_once()          # 2nd failure -> switch
+        self.assertEqual(self.fo.status()["active"], "eth1")
+        self.assertEqual(self.switches[-1][0], "eth1")
+
+    def test_failback_on_recovery(self):
+        state = {"eth0": False, "eth1": True}
+        self.fo._pinger = lambda iface, t: state[iface]
+        self.fo.check_once()
+        self.fo.check_once()          # failover to eth1
+        self.assertEqual(self.fo.status()["active"], "eth1")
+        state["eth0"] = True
+        self.fo.check_once()          # 1 success of primary
+        self.fo.check_once()          # 2 -> failback
+        self.assertEqual(self.fo.status()["active"], "eth0")
+        self.assertEqual(self.switches[-1][0], "eth0")
+
+    def test_disabled_no_action(self):
+        self.fo.configure({"enabled": False})
+        self.fo._pinger = lambda iface, t: False
+        self.fo.check_once()
+        self.assertEqual(self.fo.status()["active"], "eth0")  # unchanged
+
+
+class TestWlan(unittest.TestCase):
+    def setUp(self) -> None:
+        from fw import wlan as wlan_mod
+        # fresh DB per test method (settings survive in shared files otherwise)
+        self.db_path = os.path.join(_TMP, f"t6-{self._testMethodName}.db")
+        self.store = Store(path=self.db_path)
+        self.wl = wlan_mod.WlanManager(self.store)
+
+    def test_add_ap_and_zone(self):
+        ap = self.wl.add_ap({"ssid": "Office", "iface": "wlan0", "pass": "password123",
+                             "channel": 6, "zone": "lan"})
+        self.assertEqual(ap["band"], "g")
+        zones = self.store.get_setting("zones")
+        self.assertIn("wlan0", zones["lan"])
+        # duplicate iface rejected
+        with self.assertRaises(ValueError):
+            self.wl.add_ap({"ssid": "X", "iface": "wlan0", "channel": 1})
+
+    def test_5ghz_band(self):
+        ap = self.wl.add_ap({"ssid": "5G", "iface": "wlan1", "channel": 36})
+        self.assertEqual(ap["band"], "a")
+
+    def test_validation(self):
+        with self.assertRaises(ValueError):
+            self.wl.add_ap({"ssid": "", "iface": "wlan0", "channel": 6})
+        with self.assertRaises(ValueError):
+            self.wl.add_ap({"ssid": "ok", "iface": "wlan0", "pass": "short", "channel": 6})
+
+    def test_disable_removes_from_zone(self):
+        ap = self.wl.add_ap({"ssid": "Office", "iface": "wlan0", "channel": 6})
+        self.wl.set_enabled(ap["id"], False)
+        zones = self.store.get_setting("zones")
+        self.assertNotIn("wlan0", zones["lan"])
+
+    def test_remove_ap(self):
+        ap = self.wl.add_ap({"ssid": "Temp", "iface": "wlan2", "channel": 11})
+        self.wl.remove_ap(ap["id"])
+        self.assertEqual(self.wl.list_aps(), [])
+
+    def test_hostapd_conf(self):
+        ap = self.wl.add_ap({"ssid": "Office", "iface": "wlan0", "pass": "password123",
+                             "channel": 6, "country": "by"})
+        conf = self.wl.conf_for(ap)
+        self.assertIn("ssid=Office", conf)
+        self.assertIn("wpa_passphrase=password123", conf)
+        self.assertIn("country_code=BY", conf)
+        self.assertIn("hw_mode=g", conf)
+
+    def test_apply_sim(self):
+        self.wl.add_ap({"ssid": "Office", "iface": "wlan0", "pass": "password123",
+                        "channel": 6})
+        ok, msg = self.wl.apply()
+        self.assertTrue(ok)
+        # config file generated in data dir (sim)
+        confs = list((Path(_TMP) / "hostapd").glob("fwgate-*.conf"))
+        self.assertTrue(confs, msg)
+
+
+class TestUpdate(unittest.TestCase):
+    def test_parse_tag(self):
+        from fw import update as upd
+        self.assertEqual(upd.parse_tag("v0.2.0-15"), ("0.2.0", 15))
+        self.assertEqual(upd.parse_tag("v0.2.0"), ("0.2.0", 0))
+        self.assertEqual(upd.parse_tag("garbage"), ("0.0.0", 0))
+
+    def test_is_newer(self):
+        from fw import update as upd
+        self.assertTrue(upd.is_newer("0.3.0", 1, "0.2.0", "15"))
+        self.assertFalse(upd.is_newer("0.2.0", 15, "0.2.0", "15"))
+        self.assertTrue(upd.is_newer("0.2.0", 16, "0.2.0", "15"))
+        self.assertFalse(upd.is_newer("0.2.0", 14, "0.2.0", "15"))
+        # local 'dev' build: any release of same version is newer
+        self.assertTrue(upd.is_newer("0.2.0", 1, "0.2.0", "dev"))
+
+
 class TestApi(unittest.TestCase):
     """Smoke test over HTTP with sim-mode app."""
 
