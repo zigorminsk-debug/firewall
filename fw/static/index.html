@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FWGate — Firewall</title>
+<link rel="stylesheet" href="/static/style.css">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🛡️</text></svg>">
+</head>
+<body>
+
+<!-- ============ LOGIN ============ -->
+<div id="login-view" class="login-wrap hidden">
+  <div class="login-card">
+    <div class="login-logo">🛡️ FWGate</div>
+    <div class="login-sub">Межсетевой экран · вход в панель управления</div>
+    <form id="login-form" autocomplete="off">
+      <label>Логин</label>
+      <input id="login-user" value="admin" required>
+      <label>Пароль</label>
+      <input id="login-pass" type="password" required>
+      <div id="login-error" class="login-error hidden"></div>
+      <button type="submit" class="btn primary wide">Войти</button>
+    </form>
+    <div class="login-hint">Смените пароль по умолчанию после первого входа</div>
+  </div>
+</div>
+
+<!-- ============ APP ============ -->
+<div id="app-view" class="app hidden">
+  <aside class="sidebar">
+    <div class="brand">🛡️ FWGate <span id="brand-ver"></span></div>
+    <nav id="nav">
+      <a href="#dashboard" data-page="dashboard" class="active">📊 Дашборд</a>
+      <a href="#rules" data-page="rules">🧱 Политики</a>
+      <a href="#traffic" data-page="traffic">🚦 Трафик / QoS</a>
+      <a href="#protection" data-page="protection">🚧 Защита</a>
+      <a href="#vpn" data-page="vpn">🔐 VPN</a>
+      <a href="#isp" data-page="isp">🌐 Интернет</a>
+      <a href="#logs" data-page="logs">📜 Журнал</a>
+      <a href="#settings" data-page="settings">⚙️ Настройки</a>
+    </nav>
+    <div class="sidebar-foot">
+      <div id="sb-mode" class="mode-badge"></div>
+      <button id="btn-logout" class="btn ghost small">Выйти</button>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <h1 id="page-title">Дашборд</h1>
+      <div class="topbar-actions">
+        <span id="dirty-badge" class="badge warn hidden">● есть изменения</span>
+        <button id="btn-apply" class="btn primary">✅ Применить</button>
+      </div>
+    </header>
+    <div id="content" class="content"><!-- pages injected --></div>
+  </main>
+</div>
+
+<!-- modal -->
+<div id="modal-back" class="modal-back hidden">
+  <div class="modal">
+    <div class="modal-head"><h3 id="modal-title"></h3><button class="icon-btn" onclick="closeModal()">✕</button></div>
+    <div id="modal-body" class="modal-body"></div>
+  </div>
+</div>
+
+<div id="toasts" class="toasts"></div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

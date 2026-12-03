@@ -1,0 +1,7 @@
+# runtime data (DB, credentials) — never commit
+data/
+*.db
+*.db-wal
+*.db-shm
+__pycache__/
+*.pyc
