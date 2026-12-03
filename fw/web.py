@@ -682,8 +682,12 @@ def api_failover_switch(h: Handler, m: re.Match, q: dict) -> None:
 # ----- self-update -----
 @route("GET", r"/api/update")
 def api_update(h: Handler, m: re.Match, q: dict) -> None:
-    info = APP.update_info or update.check_latest()
-    APP.update_info = info
+    # manual check is always fresh; fall back to cache only on error
+    info = update.check_latest()
+    if info.get("error") and APP.update_info and not APP.update_info.get("error"):
+        info = APP.update_info
+    else:
+        APP.update_info = info
     h._json({
         **info,
         "local_version": config.APP_VERSION,

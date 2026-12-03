@@ -74,9 +74,9 @@ jobs:
             gh release upload "$TAG" "fwgate-${TAG}.tar.gz" "fwgate-${TAG}.sha256" --clobber
           else
             NOTES="FWGate ${VERSION} — build #${BUILD}
-          
+
           Commit: ${GITHUB_SHA}
-          Instal: \`curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/install.sh | sudo bash\`"
+          Install: \`curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/install.sh | sudo bash\`"
             gh release create "$TAG" "fwgate-${TAG}.tar.gz" "fwgate-${TAG}.sha256" \
               --title "FWGate ${VERSION} (build #${BUILD})" \
               --notes "$NOTES"
