@@ -1,5 +1,6 @@
 # runtime data (DB, credentials) — never commit
 data/
+.run-data/
 *.db
 *.db-wal
 *.db-shm

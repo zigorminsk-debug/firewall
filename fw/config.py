@@ -6,7 +6,7 @@ import os
 import pathlib
 
 APP_NAME = "FWGate"
-APP_VERSION = "0.2.0"
+APP_VERSION = "0.3.0"
 HTTP_PORT = int(os.environ.get("FWGATE_PORT", "8080"))
 HTTP_HOST = os.environ.get("FWGATE_HOST", "0.0.0.0")
 
@@ -77,6 +77,28 @@ DEFAULT_SETTINGS: dict = {
     },
     # self-update from GitHub Releases
     "update": {"auto": True, "check_hours": 6},
+    # LDAP / Active Directory (Windows Server) authentication
+    "ldap": {
+        "enabled": False,
+        "server": "ldap://dc01.domain.local:389",  # or ldaps://dc:636
+        "bind_dn": "CN=svc-fwgate,CN=Users,DC=domain,DC=local",
+        "bind_pass": "",
+        "base_dn": "DC=domain,DC=local",
+        "user_filter": "(sAMAccountName={user})",  # {user} = escaped login
+        "upn_suffix": "",        # if set: direct bind user@suffix (no search)
+        "admin_group": "",       # DN/CN of group whose members get admin role
+        "sync_filter": "",       # extra LDAP filter for user sync
+        "sync_limit": 500,
+        "timeout": 5,
+        "fallback_local": True,  # allow local users if LDAP is down
+    },
+    # DNS content filter: block domains grouped by site categories
+    "content": {
+        "enabled": False,
+        "upstream": ["1.1.1.1", "8.8.8.8"],
+        "port": 5354,            # local DNS listener (LAN DNS redirected here)
+        "redirect": True,        # nft: redirect LAN :53 -> filter
+    },
 }
 
 

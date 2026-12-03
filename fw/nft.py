@@ -151,9 +151,20 @@ class NftManager:
                 else:
                     lines.append("    oifname != \"lo\" masquerade")
             lines.append("  }")
-        if dnat_rules:
+        # DNS redirect for the content filter (LAN :53 -> local filter port)
+        content_cfg = st.get_setting("content") or {}
+        lan_ifs = self._zone_ifaces("lan")
+        dns_redirect = (bool(content_cfg.get("enabled"))
+                        and bool(content_cfg.get("redirect", True))
+                        and bool(lan_ifs))
+        if dnat_rules or dns_redirect:
             lines.append("  chain prerouting {")
             lines.append("    type nat hook prerouting priority -100;")
+            if dns_redirect:
+                cport = int(content_cfg.get("port") or 5354)
+                iname = ", ".join(f'"{i}"' for i in lan_ifs)
+                lines.append(f"    iifname {{ {iname} }} udp dport 53 redirect to :{cport}")
+                lines.append(f"    iifname {{ {iname} }} tcp dport 53 redirect to :{cport}")
             for r in dnat_rules:
                 parts = ["   "]
                 ifs_in = self._zone_ifaces(r["src_zone"]) if r["src_zone"] != "any" else []

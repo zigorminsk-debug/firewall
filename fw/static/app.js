@@ -79,10 +79,11 @@ function showApp() {
 /* ---------- router ---------- */
 const TITLES = {
   dashboard: "Дашборд", rules: "Политики фильтрации", traffic: "Трафик / QoS",
-  protection: "Защита · White/Black-листы", vpn: "VPN (WireGuard)",
-  isp: "Интернет-подключение", failover: "Резервирование провайдеров",
-  wlan: "Wi-Fi точки доступа", logs: "Журнал событий",
-  guide: "Руководство по настройке", settings: "Настройки",
+  protection: "Защита · White/Black-листы", content: "Фильтр контента (категории сайтов)",
+  vpn: "VPN (WireGuard)", isp: "Интернет-подключение",
+  failover: "Резервирование провайдеров",
+  wlan: "Wi-Fi точки доступа", ldap: "LDAP / Active Directory",
+  logs: "Журнал событий", guide: "Руководство по настройке", settings: "Настройки",
 };
 function nav(page) {
   STATE.page = page;
@@ -122,10 +123,12 @@ async function render() {
     if (page === "rules") return await renderRules(c);
     if (page === "traffic") return await renderTraffic(c);
     if (page === "protection") return await renderProtection(c);
+    if (page === "content") return await renderContent(c);
     if (page === "vpn") return await renderVpn(c);
     if (page === "isp") return await renderIsp(c);
     if (page === "failover") return await renderFailover(c);
     if (page === "wlan") return await renderWlan(c);
+    if (page === "ldap") return await renderLdap(c);
     if (page === "logs") return await renderLogs(c);
     if (page === "guide") return await renderGuide(c);
     if (page === "settings") return await renderSettings(c);
@@ -657,7 +660,8 @@ async function renderFailover(c) {
   const fo = await api("GET", "/api/failover");
   const chRows = fo.channels.map((ch, i) => `<tr>
     <td><b>${esc(ch.name)}</b> ${ch.active ? '<span class="badge ok">ACTIVE</span>' : ""}</td>
-    <td class="mono">${esc(ch.iface)}</td>
+    <td class="mono">${esc(ch.iface)}${ch.type && ch.type !== "iface"
+      ? ` <span class="badge muted">${esc(ch.type === "vlan" ? "vlan " + ch.vlan_id : "pppoe")}</span>` : ""}</td>
     <td class="mono">${esc(ch.gateway || "auto")}</td>
     <td>${ch.priority}</td>
     <td>${ch.up === null || ch.up === undefined ? '<span class="badge muted">нет данных</span>'
@@ -744,43 +748,98 @@ window.foSwitch = async function (iface) {
 };
 window.editChannel = function (ch) {
   const isNew = !ch;
-  ch = ch || { name: "", iface: "", gateway: "", priority: 50 };
+  ch = ch || { name: "", type: "iface", iface: "", gateway: "", priority: 50 };
+  const t = ch.type || "iface";
   openModal(isNew ? "Новый канал провайдера" : `Канал: ${ch.name}`, `
   <div class="form-grid">
     <div class="field"><label>Название</label><input id="fc-name" value="${esc(ch.name)}" placeholder="Провайдер А"></div>
-    <div class="field"><label>Интерфейс</label><input id="fc-iface" value="${esc(ch.iface)}" placeholder="eth0 / ppp0"></div>
-    <div class="field"><label>Шлюз (пусто = авто/DHCP)</label><input id="fc-gw" value="${esc(ch.gateway || "")}"></div>
+    <div class="field"><label>Тип канала</label>
+      <select id="fc-type" onchange="fcTypeChanged()">
+        <option value="iface" ${t === "iface" ? "selected" : ""}>Обычный интерфейс (eth0, ppp0)</option>
+        <option value="vlan" ${t === "vlan" ? "selected" : ""}>VLAN на одном порту (второй провайдер)</option>
+        <option value="pppoe" ${t === "pppoe" ? "selected" : ""}>PPPoE-сессия на том же порту</option>
+      </select></div>
+    <div class="field" id="fc-parent-w"><label>Физический интерфейс (parent)</label>
+      <input id="fc-parent" value="${esc(ch.parent || "")}" placeholder="eth0"></div>
+    <div class="field" id="fc-vlan-w"><label>VLAN ID (1–4094)</label>
+      <input id="fc-vlan" type="number" min="1" max="4094" value="${ch.vlan_id || 100}"></div>
+    <div class="field" id="fc-addr-w"><label>Адрес VLAN (CIDR, опц.)</label>
+      <input id="fc-addr" value="${esc(ch.address || "")}" placeholder="10.10.10.2/24"></div>
+    <div class="field" id="fc-user-w"><label>PPPoE пользователь</label>
+      <input id="fc-user" value="${esc(ch.user || "")}"></div>
+    <div class="field" id="fc-pass-w"><label>PPPoE пароль</label>
+      <input id="fc-pass" type="password" value="${esc(ch._pw || "")}"></div>
+    <div class="field" id="fc-unit-w"><label>Интерфейс PPP (pppN)</label>
+      <input id="fc-unit" value="${esc(ch.iface || "")}" placeholder="ppp1"></div>
+    <div class="field" id="fc-iface-w"><label>Интерфейс</label>
+      <input id="fc-iface" value="${esc(ch.iface || "")}" placeholder="eth0 / ppp0"></div>
+    <div class="field" id="fc-gw-w"><label>Шлюз (пусто = авто/DHCP)</label>
+      <input id="fc-gw" value="${esc(ch.gateway || "")}"></div>
     <div class="field"><label>Приоритет (0 — основной, больше — резерв)</label>
-      <input id="fc-prio" type="number" min="0" value="${ch.priority}"></div>
+      <input id="fc-prio" type="number" min="0" value="${ch.priority || 0}"></div>
   </div>
+  <div class="stat-sub" id="fc-hint" style="margin-bottom:8px"></div>
   <div class="form-actions">
     <button class="btn" onclick="closeModal()">Отмена</button>
     <button class="btn primary" onclick="saveChannel(${isNew ? "null" : JSON.stringify(ch.iface)})">Сохранить</button>
   </div>`);
+  fcTypeChanged();
+};
+window.fcTypeChanged = function () {
+  const t = $("#fc-type").value;
+  const show = (id, on) => { const el = $(id); if (el) el.style.display = on ? "" : "none"; };
+  show("#fc-parent-w", t !== "iface");
+  show("#fc-vlan-w", t === "vlan");
+  show("#fc-addr-w", t === "vlan");
+  show("#fc-user-w", t === "pppoe");
+  show("#fc-pass-w", t === "pppoe");
+  show("#fc-unit-w", t === "pppoe");
+  show("#fc-iface-w", t === "iface");
+  show("#fc-gw-w", t === "iface");
+  const hint = $("#fc-hint");
+  if (hint) hint.innerHTML = t === "vlan"
+    ? "Второй провайдер через один порт: тегированный VLAN (например eth0.100). Интерфейс создаётся автоматически."
+    : t === "pppoe"
+    ? "Вторая PPPoE-сессия на том же физическом порте (параллельно основной). Интерфейс — pppN."
+    : "Обычный интерфейс или уже существующий ppp0.";
 };
 window.saveChannel = async function (oldIface) {
+  const t = $("#fc-type").value;
   const ch = {
-    name: $("#fc-name").value.trim(), iface: $("#fc-iface").value.trim(),
-    gateway: $("#fc-gw").value.trim(), priority: parseInt($("#fc-prio").value, 10) || 0,
+    name: $("#fc-name").value.trim(), type: t,
+    gateway: $("#fc-gw") && $("#fc-gw").value.trim(),
+    priority: parseInt($("#fc-prio").value, 10) || 0,
   };
-  if (!ch.iface) return toast("Укажите интерфейс", "err");
+  if (t === "iface") {
+    ch.iface = $("#fc-iface").value.trim();
+    if (!ch.iface) return toast("Укажите интерфейс", "err");
+  } else if (t === "vlan") {
+    ch.parent = $("#fc-parent").value.trim();
+    ch.vlan_id = parseInt($("#fc-vlan").value, 10) || 0;
+    ch.address = $("#fc-addr").value.trim();
+    if (!ch.parent || !ch.vlan_id) return toast("Укажите parent и VLAN ID", "err");
+  } else {
+    ch.parent = $("#fc-parent").value.trim();
+    ch.user = $("#fc-user").value.trim();
+    ch._pw = $("#fc-pass").value;
+    ch.iface = $("#fc-unit").value.trim();
+    if (!ch.parent || !ch.user || !ch.iface)
+      return toast("Укажите parent, пользователя и интерфейс pppN", "err");
+  }
   try {
     const cur = await api("GET", "/api/failover");
-    let channels = cur.channels.filter(x => x.iface !== oldIface).map(x => ({
-      name: x.name, iface: x.iface, gateway: x.gateway, priority: x.priority,
-    }));
+    // keep full channel objects (types/parent/etc), drop only the edited one
+    let channels = cur.channels.filter(x => x.iface !== oldIface);
     channels.push(ch);
     await api("PUT", "/api/failover", { channels });
-    closeModal(); setDirty(true); toast("Канал сохранён", "ok"); render();
+    closeModal(); setDirty(true); toast("Канал сохранён — нажмите ✅ Применить для создания VLAN/PPPoE", "ok"); render();
   } catch (e) { toast(e.message, "err"); }
 };
 window.delChannel = async function (iface) {
   if (!confirm("Удалить канал?")) return;
   try {
     const cur = await api("GET", "/api/failover");
-    const channels = cur.channels.filter(x => x.iface !== iface).map(x => ({
-      name: x.name, iface: x.iface, gateway: x.gateway, priority: x.priority,
-    }));
+    const channels = cur.channels.filter(x => x.iface !== iface);
     await api("PUT", "/api/failover", { channels });
     render();
   } catch (e) { toast(e.message, "err"); }
@@ -884,6 +943,251 @@ window.applyAll = async function () {
   btn.click();
 };
 
+/* ===== content filter (site categories) ===== */
+async function renderContent(c) {
+  const d = await api("GET", "/api/content");
+  const cfg = d.config || {};
+  const st = d.status || {};
+  const stats = st.stats || {};
+  const havePreset = new Set(d.groups.map(g => g.name));
+  const presetBtns = d.presets.map(k => {
+    const label = k;
+    return `<button class="btn small" onclick="addPreset('${esc(label)}')">＋ ${esc(label)}</button>`;
+  }).join(" ");
+  const rows = d.groups.map(g => `<tr>
+    <td><b>${esc(g.name)}</b> ${g.builtin ? '<span class="badge muted">набор</span>' : ""}</td>
+    <td>${g.count}</td>
+    <td><label class="tgl"><input type="checkbox" ${g.enabled ? "checked" : ""}
+      onchange="grpToggle(${g.id}, this.checked)"><i></i></label></td>
+    <td>${(stats.by_group && stats.by_group[g.name]) || 0}</td>
+    <td class="right"><div class="row-actions">
+      <button class="btn small" onclick="grpEdit(${g.id})">✏️</button>
+      <button class="btn small danger" onclick="grpDel(${g.id})">🗑</button>
+    </div></td></tr>`).join("");
+  const recent = (st.recent || []).slice(0, 10).map(r =>
+    `<tr><td class="mono">${esc(fmtTime(r.ts))}</td><td class="mono">${esc(r.domain)}</td>
+     <td>${esc(r.group)}</td></tr>`).join("");
+  c.innerHTML = `
+  <div class="section-note">📵 Фильтр контента блокирует доступ к сайтам по
+  <b>группам-категориям</b> на уровне DNS: клиенты получают 0.0.0.0 вместо ответа.
+  LAN-запросы перенаправляются сюда правилом nftables (<span class="mono">redirect :53</span>),
+  либо укажите этот сервер как DNS в DHCP.</div>
+  <div class="grid c4" style="margin-bottom:16px">
+    <div class="card"><h3>Фильтр</h3>
+      <label class="tgl" style="vertical-align:middle"><input type="checkbox" ${cfg.enabled ? "checked" : ""}
+        onchange="cfToggle(this.checked)"><i></i></label>
+      <span class="stat-sub" style="margin-left:8px">включён</span>
+      <div class="stat-sub" style="margin-top:8px">Слушатель: <b class="mono">:${cfg.port || 5354}</b>
+      ${st.running ? '<span class="badge ok">RUN</span>' : '<span class="badge muted">STOP</span>'}</div></div>
+    <div class="card"><h3>Статистика</h3>
+      <div class="stat-sub">Запросов: <b>${stats.queries || 0}</b></div>
+      <div class="stat-sub">Заблокировано: <b>${stats.blocked || 0}</b></div>
+      <div class="stat-sub">Пропущено: <b>${stats.forwarded || 0}</b></div></div>
+    <div class="card"><h3>DNS-редирект</h3>
+      <label class="tgl" style="vertical-align:middle"><input type="checkbox" ${cfg.redirect !== false ? "checked" : ""}
+        onchange="cfRedirect(this.checked)"><i></i></label>
+      <span class="stat-sub" style="margin-left:8px">LAN :53 → фильтр</span>
+      <div class="stat-sub" style="margin-top:8px">После включения нажмите
+      <b>✅ Применить</b> для обновления nft.</div></div>
+    <div class="card"><h3>Проверка домена</h3>
+      <div class="row" style="gap:6px"><input id="cf-test-d" placeholder="example.com" style="flex:1">
+      <button class="btn small" onclick="cfTest()">🔍</button></div>
+      <div id="cf-test-r" class="stat-sub" style="margin-top:8px"></div></div>
+  </div>
+  <div class="card" style="margin-bottom:16px;padding:6px 10px">
+    <h3 style="padding:10px 8px 0">Группы сайтов</h3>
+    <table><thead><tr><th>Группа</th><th>Доменов</th><th>Вкл.</th><th>Блоков</th><th></th></tr></thead>
+      <tbody>${rows || `<tr><td colspan="5" class="empty">групп нет — добавьте набор ниже или создайте свою</td></tr>`}</tbody></table>
+    <div class="row" style="padding:10px 8px;gap:8px;flex-wrap:wrap;align-items:center">
+      <button class="btn small primary" onclick="grpEdit(null)">＋ Своя группа</button>
+      <span class="stat-sub">Готовые наборы:</span>${presetBtns}
+    </div>
+    <div class="row" style="padding:0 8px 12px;gap:6px">
+      <input id="cf-upstream" value="${esc((cfg.upstream || []).join(", "))}" placeholder="DNS-серверы через запятую" style="flex:1">
+      <input id="cf-port" type="number" min="1024" max="65535" value="${cfg.port || 5354}" style="width:110px" title="Порт слушателя">
+      <button class="btn small" onclick="cfSaveNet()">Сохранить DNS</button>
+    </div>
+  </div>
+  <div class="card" style="padding:6px 10px">
+    <h3 style="padding:10px 8px 0">Последние блокировки</h3>
+    <table><thead><tr><th>Время</th><th>Домен</th><th>Группа</th></tr></thead>
+      <tbody>${recent || `<tr><td colspan="3" class="empty">пока пусто</td></tr>`}</tbody></table></div>`;
+}
+window.cfToggle = async function (on) {
+  try { await api("PUT", "/api/content", { enabled: on }); toast(on ? "Фильтр включён" : "Фильтр выключен", "ok"); render(); }
+  catch (e) { toast(e.message, "err"); render(); }
+};
+window.cfRedirect = async function (on) {
+  try { await api("PUT", "/api/content", { redirect: on }); if (on) setDirty(true); toast("Сохранено", "ok"); }
+  catch (e) { toast(e.message, "err"); }
+};
+window.cfSaveNet = async function () {
+  try {
+    await api("PUT", "/api/content", {
+      upstream: $("#cf-upstream").value.split(",").map(x => x.trim()).filter(Boolean),
+      port: parseInt($("#cf-port").value, 10) || 5354,
+    });
+    toast("DNS-настройки сохранены", "ok"); render();
+  } catch (e) { toast(e.message, "err"); }
+};
+window.cfTest = async function () {
+  const domain = $("#cf-test-d").value.trim();
+  if (!domain) return;
+  try {
+    const r = await api("POST", "/api/content/test", { domain });
+    $("#cf-test-r").innerHTML = r.blocked
+      ? `<span class="badge err">блок</span> группа «${esc(r.group)}» (паттерн ${esc(r.pattern)})`
+      : `<span class="badge ok">разрешён</span>`;
+  } catch (e) { $("#cf-test-r").textContent = e.message; }
+};
+window.addPreset = async function (key) {
+  try { await api("POST", "/api/content/presets", { preset: key }); toast("Набор добавлен", "ok"); render(); }
+  catch (e) { toast(e.message, "err"); }
+};
+window.grpToggle = async function (id, on) {
+  try { await api("PUT", `/api/content/groups/${id}`, { enabled: on }); }
+  catch (e) { toast(e.message, "err"); render(); }
+};
+window.grpDel = async function (id) {
+  if (!confirm("Удалить группу и все её домены?")) return;
+  try { await api("DELETE", `/api/content/groups/${id}`); render(); }
+  catch (e) { toast(e.message, "err"); }
+};
+window.grpEdit = async function (id) {
+  let g = { name: "", domains: [], enabled: 1 };
+  if (id !== null) {
+    const d = await api("GET", "/api/content");
+    g = d.groups.find(x => x.id === id) || g;
+  }
+  openModal(id === null ? "Новая группа сайтов" : `Группа: ${g.name}`, `
+  <div class="form-grid">
+    <div class="field"><label>Название</label><input id="cg-name" value="${esc(g.name)}" placeholder="Соцсети"></div>
+    <div class="field"><label>Включена</label>
+      <label class="tgl"><input id="cg-en" type="checkbox" ${g.enabled ? "checked" : ""}><i></i></label></div>
+    <div class="field" style="grid-column:1/-1"><label>Домены (по одному на строку; <span class="mono">example.com</span> покрывает и поддомены)</label>
+      <textarea id="cg-dom" rows="8" style="width:100%;font-family:monospace;font-size:12px"
+        placeholder="example.com&#10;*.block-me.ru">${esc((g.domains || []).join("\n"))}</textarea></div>
+  </div>
+  <div class="form-actions">
+    <button class="btn" onclick="closeModal()">Отмена</button>
+    <button class="btn primary" onclick="grpSave(${id === null ? "null" : id})">Сохранить</button>
+  </div>`);
+};
+window.grpSave = async function (id) {
+  const body = {
+    name: $("#cg-name").value.trim(),
+    enabled: $("#cg-en").checked,
+    domains: $("#cg-dom").value.split("\n").map(x => x.trim()).filter(Boolean),
+  };
+  if (!body.name) return toast("Укажите название", "err");
+  try {
+    if (id === null) await api("POST", "/api/content/groups", body);
+    else await api("PUT", `/api/content/groups/${id}`, body);
+    closeModal(); render();
+  } catch (e) { toast(e.message, "err"); }
+};
+
+/* ===== ldap / active directory ===== */
+async function renderLdap(c) {
+  const d = await api("GET", "/api/ldap");
+  const cfg = d.config || {};
+  const st = d.status || {};
+  const users = await api("GET", "/api/users");
+  const uRows = users.users.map(u => `<tr>
+    <td class="mono">${esc(u.username)}</td>
+    <td>${u.role === "admin" ? '<span class="badge ok">admin</span>' : esc(u.role)}</td>
+    <td>${u.source === "ldap" ? '<span class="badge muted">LDAP</span>' : '<span class="badge">local</span>'}</td>
+    <td class="right">${u.source === "ldap" ? `<button class="btn small danger" onclick="ldapDelUser('${esc(u.username)}')">🗑</button>` : ""}</td>
+  </tr>`).join("");
+  const ls = st.last_sync;
+  c.innerHTML = `
+  <div class="section-note">👥 Аутентификация и синхронизация пользователей с
+  <b>Active Directory (Windows Server)</b>. Требуется пакет
+  <span class="mono">python3-ldap3</span> ${st.available ? '<span class="badge ok">установлен</span>' : '<span class="badge err">не установлен — apt install python3-ldap3</span>'}.
+  Пароли хранятся в AD; локальные админы работают всегда (страховка при
+  недоступности сервера).</div>
+  <div class="grid c2" style="margin-bottom:16px">
+    <div class="card"><h3>Подключение к AD</h3>
+      <div class="form-grid">
+        <div class="field"><label>Включить LDAP-вход</label>
+          <label class="tgl"><input id="ld-en" type="checkbox" ${cfg.enabled ? "checked" : ""}><i></i></label></div>
+        <div class="field"><label>Страховка — локальные пользователи</label>
+          <label class="tgl"><input id="ld-fb" type="checkbox" ${cfg.fallback_local !== false ? "checked" : ""}><i></i></label></div>
+        <div class="field" style="grid-column:1/-1"><label>Сервер (ldap:// или ldaps://)</label>
+          <input id="ld-srv" value="${esc(cfg.server || "ldap://dc01.domain.local:389")}" placeholder="ldap://dc01.domain.local:389"></div>
+        <div class="field"><label>Сервисная учётка (bind DN)</label>
+          <input id="ld-dn" value="${esc(cfg.bind_dn || "")}" placeholder="CN=svc-fwgate,CN=Users,DC=domain,DC=local"></div>
+        <div class="field"><label>Пароль сервисной учётки</label>
+          <input id="ld-pw" type="password" value="" placeholder="${cfg.bind_pass_set ? "•••• (задан)" : "не задан"}"></div>
+        <div class="field" style="grid-column:1/-1"><label>Base DN</label>
+          <input id="ld-base" value="${esc(cfg.base_dn || "")}" placeholder="DC=domain,DC=local"></div>
+        <div class="field"><label>Фильтр пользователя</label>
+          <input id="ld-uf" value="${esc(cfg.user_filter || "(sAMAccountName={user})")}"></div>
+        <div class="field"><label>Прямой UPN-вход (suffix, опц.)</label>
+          <input id="ld-upn" value="${esc(cfg.upn_suffix || "")}" placeholder="domain.local"></div>
+        <div class="field"><label>Группа администраторов (DN/CN)</label>
+          <input id="ld-ag" value="${esc(cfg.admin_group || "")}" placeholder="FWGate-Admins"></div>
+        <div class="field"><label>Фильтр синхронизации</label>
+          <input id="ld-sf" value="${esc(cfg.sync_filter || "")}" placeholder="(objectClass=user)"></div>
+      </div>
+      <div class="form-actions">
+        <button class="btn" onclick="ldTest()">🔌 Тест</button>
+        <button class="btn primary" onclick="ldSave()">Сохранить</button>
+      </div></div>
+    <div class="card"><h3>Синхронизация</h3>
+      <div class="stat-sub">Статус: ${st.available
+        ? (st.enabled ? '<span class="badge ok">включён</span>' : '<span class="badge muted">выключен</span>')
+        : '<span class="badge err">ldap3 нет</span>'}</div>
+      <div class="stat-sub">Последняя синхронизация: <b>${ls ? fmtTime(ls.ts) : "—"}</b>
+        ${ls && ls.ok ? `— ${ls.synced} польз., ${ls.admins || 0} админов` : ""}</div>
+      ${st.last_error ? `<div class="stat-sub" style="color:var(--err)">Ошибка: ${esc(st.last_error)}</div>` : ""}
+      <div class="stat-sub" style="margin-top:10px">Синхронизация импортирует пользователей из AD
+      (по фильтру), обновляет роли по группе администраторов и удаляет
+      пропавших. Роли: члены группы — <b>admin</b>, остальные — <b>user</b>.</div>
+      <div class="form-actions"><button class="btn primary" onclick="ldSync()">🔄 Синхронизировать</button></div>
+      <div class="stat-sub" style="margin-top:6px">Вход: при включённом LDAP пароль проверяется
+      на сервере AD; при недоступности AD — по локальной базе (если включена страховка).</div>
+    </div>
+  </div>
+  <div class="card" style="padding:6px 10px">
+    <h3 style="padding:10px 8px 0">Пользователи</h3>
+    <table><thead><tr><th>Логин</th><th>Роль</th><th>Источник</th><th></th></tr></thead>
+      <tbody>${uRows}</tbody></table></div>`;
+}
+window.ldSave = async function () {
+  try {
+    const body = {
+      enabled: $("#ld-en").checked, fallback_local: $("#ld-fb").checked,
+      server: $("#ld-srv").value.trim(), bind_dn: $("#ld-dn").value.trim(),
+      base_dn: $("#ld-base").value.trim(), user_filter: $("#ld-uf").value.trim(),
+      upn_suffix: $("#ld-upn").value.trim(), admin_group: $("#ld-ag").value.trim(),
+      sync_filter: $("#ld-sf").value.trim(),
+    };
+    const pw = $("#ld-pw").value;
+    if (pw) body.bind_pass = pw;
+    await api("PUT", "/api/ldap", body);
+    toast("LDAP сохранён", "ok"); render();
+  } catch (e) { toast(e.message, "err"); }
+};
+window.ldTest = async function () {
+  try {
+    const r = await api("POST", "/api/ldap/test", {});
+    toast(r.ok ? `OK — ${r.info || "привязка успешна"}` : `Ошибка: ${r.error}`, r.ok ? "ok" : "err");
+  } catch (e) { toast(e.message, "err"); }
+};
+window.ldSync = async function () {
+  try {
+    const r = await api("POST", "/api/ldap/sync", {});
+    toast(`Синхронизировано: ${r.synced} польз. (админов: ${r.admins || 0})`, "ok");
+    render();
+  } catch (e) { toast(e.message, "err"); }
+};
+window.ldapDelUser = async function (username) {
+  if (!confirm(`Удалить LDAP-пользователя ${username}?`)) return;
+  try { await api("DELETE", `/api/users/${encodeURIComponent(username)}`); render(); }
+  catch (e) { toast(e.message, "err"); }
+};
+
 /* ===== guide (полный гайд по настройкам) ===== */
 async function renderGuide(c) {
   c.innerHTML = `
@@ -970,6 +1274,10 @@ async function renderGuide(c) {
     <ol style="padding-left:20px;line-height:1.8">
       <li>🔀 Резервирование → <b>＋ Канал</b>: основной (eth0/ppp0, приоритет 0) и резервный
         (4G-модем/второй провайдер, приоритет 50).</li>
+      <li><b>Два провайдера через один порт:</b> в редакторе канала выберите тип
+        <i>VLAN</i> (провайдер тегирует трафик — укажите parent и VLAN ID) или
+        <i>PPPoE-сессия</i> (вторая сессия на том же кабеле — parent, логин, пароль,
+        интерфейс pppN). Ресурсы создаются автоматически при <b>✅ Применить</b>.</li>
       <li>Включите мониторинг: пинг идёт <b>через интерфейс канала</b> — ловит не только обрыв
         кабеля, но и «мёртвый» канал провайдера при link-up.</li>
       <li>При ${"«"}неудач подряд → переключение маршрута; когда основной снова отвечает
@@ -993,16 +1301,48 @@ async function renderGuide(c) {
   </div>
 
   <div class="card" style="margin-bottom:16px">
-    <h3>9. Журнал и мониторинг</h3>
+    <h3>9. Фильтр контента (категории сайтов)</h3>
     <ol style="padding-left:20px;line-height:1.8">
-      <li>📜 Журнал: фильтры по типам (ban, failover, vpn, isp, login…), экспорт CSV.</li>
+      <li>📵 Контент → включите фильтр и <b>DNS-редирект</b> (LAN :53 → фильтр),
+        затем <b>✅ Применить</b> — nftables направит DNS-запросы LAN на локальный
+        слушатель (порт 5354 по умолчанию).</li>
+      <li>Добавьте готовые наборы (реклама, соцсети, ставки, 18+…) кнопкой
+        <b>＋</b> или создайте свою группу: название + список доменов
+        (<span class="mono">example.com</span> покрывает и поддомены).</li>
+      <li>Заблокированные домены отвечают <span class="mono">0.0.0.0</span>; последние
+        блокировки — внизу страницы, все — в 📜 Журнал (тип <span class="pill">content</span>).</li>
+      <li>Проверить домен можно в карточке «Проверка домена». Если клиенты используют
+        DoH/DoT — отключите их в браузере/ОС, иначе фильтр обходится.</li>
+    </ol>
+  </div>
+
+  <div class="card" style="margin-bottom:16px">
+    <h3>10. LDAP / Active Directory (Windows Server)</h3>
+    <ol style="padding-left:20px;line-height:1.8">
+      <li>👥 LDAP: нужен пакет <span class="mono">python3-ldap3</span> и сервисная
+        учётка с правом поиска в AD (bind DN + пароль).</li>
+      <li>Укажите сервер (<span class="mono">ldap://dc:389</span> или
+        <span class="mono">ldaps://dc:636</span>), Base DN, фильтр
+        <span class="mono">(sAMAccountName={user})</span> — кнопка <b>🔌 Тест</b>.</li>
+      <li>Группа администраторов — члены получают роль admin при синхронизации.
+        <b>🔄 Синхронизировать</b> импортирует пользователей по фильтру в список ниже.</li>
+      <li>Вход в GUI: пароль проверяется на AD; при недоступности сервера работают
+        локальные пользователи (страховка, опция по умолчанию).</li>
+    </ol>
+  </div>
+
+  <div class="card" style="margin-bottom:16px">
+    <h3>11. Журнал и мониторинг</h3>
+    <ol style="padding-left:20px;line-height:1.8">
+      <li>📜 Журнал: фильтры по типам (ban, failover, vpn, isp, login, content, ldap…),
+        экспорт CSV.</li>
       <li>Дашборд обновляется каждые 5 сек: CPU/RAM, график трафика по интерфейсам,
         состояние интернета, VPN и банов.</li>
     </ol>
   </div>
 
   <div class="card" style="margin-bottom:16px">
-    <h3>10. Обновление с GitHub</h3>
+    <h3>12. Обновление с GitHub</h3>
     <ol style="padding-left:20px;line-height:1.8">
       <li>⚙ Настройки → Обновление: авто-проверка новых релизов GitHub каждые 6 ч;
         при установке через скрипт — авто-обновление и перезапуск сервиса.</li>
@@ -1013,7 +1353,7 @@ async function renderGuide(c) {
   </div>
 
   <div class="card">
-    <h3>11. Чек-лист безопасности после настройки</h3>
+    <h3>13. Чек-лист безопасности после настройки</h3>
     <ol style="padding-left:20px;line-height:1.8">
       <li>☑ Сменён пароль admin; GUI доступен только из зон lan/vpn (mgmt-порты).</li>
       <li>☑ Whitelist управляющих сетей; пороги анти-брутфорса настроены.</li>
@@ -1028,7 +1368,8 @@ async function renderGuide(c) {
 async function renderLogs(c) {
   const kind = STATE.logKind || "";
   const d = await api("GET", `/api/events?limit=200${kind ? "&kind=" + kind : ""}`);
-  const kinds = ["", "ban", "unban", "vpn", "isp", "login", "system", "wlan", "failover", "update"];
+  const kinds = ["", "ban", "unban", "vpn", "isp", "login", "system", "wlan", "failover",
+                 "update", "content", "ldap"];
   const rows = d.events.map(e => `<tr>
     <td class="mono muted" style="white-space:nowrap">${fmtTime(e.ts)}</td>
     <td><span class="pill ${e.kind === "ban" ? "drop" : e.kind === "unban" ? "accept" : "nat"}">${esc(e.kind)}</span></td>

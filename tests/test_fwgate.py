@@ -373,6 +373,297 @@ class TestApi(unittest.TestCase):
         code, _, _ = self._req("POST", "/api/login", {"username": "admin", "password": "bad"})
         self.assertEqual(code, 401)
 
+    def test_content_ldap_users_api(self):
+        # login
+        cred = Path(_TMP) / "initial-credentials.txt"
+        pw = [l.split(": ", 1)[1] for l in cred.read_text().splitlines()
+              if l.startswith("password:")][0]
+        code, body, hdr = self._req("POST", "/api/login",
+                                    {"username": "admin", "password": pw})
+        self.assertEqual(code, 200, body)
+        sid = hdr["Set-Cookie"].split(";")[0]
+        # content: get, add group, test domain, disable
+        code, d, _ = self._req("GET", "/api/content", cookie=sid)
+        self.assertEqual(code, 200)
+        self.assertIn("groups", d)
+        self.assertIn("ads", d["presets"])
+        code, body, _ = self._req("POST", "/api/content/groups",
+                                  {"name": "API-тест", "domains": "bad.test\nx.ru"},
+                                  cookie=sid)
+        self.assertEqual(code, 200, body)
+        gid = body["id"]
+        code, r, _ = self._req("POST", "/api/content/test",
+                               {"domain": "sub.bad.test"}, cookie=sid)
+        self.assertEqual(r.get("blocked"), True)
+        code, r, _ = self._req("POST", "/api/content/test",
+                               {"domain": "example.com"}, cookie=sid)
+        self.assertEqual(r.get("blocked"), False)
+        code, _, _ = self._req("DELETE", f"/api/content/groups/{gid}", cookie=sid)
+        self.assertEqual(code, 200)
+        # preset
+        code, body, _ = self._req("POST", "/api/content/presets",
+                                  {"preset": "social"}, cookie=sid)
+        self.assertEqual(code, 200, body)
+        # ldap: get/put/test
+        code, d, _ = self._req("GET", "/api/ldap", cookie=sid)
+        self.assertEqual(code, 200)
+        self.assertNotIn("bind_pass", d["config"])
+        code, _, _ = self._req("PUT", "/api/ldap",
+                               {"server": "ldap://127.0.0.1:1", "timeout": 1},
+                               cookie=sid)
+        self.assertEqual(code, 200)
+        code, r, _ = self._req("POST", "/api/ldap/test", {}, cookie=sid)
+        self.assertFalse(r.get("ok"))  # no server in tests
+        # users list + ldap shadow delete protection
+        code, u, _ = self._req("GET", "/api/users", cookie=sid)
+        self.assertEqual(code, 200)
+        self.assertTrue(any(x["username"] == "admin" for x in u["users"]))
+        code, _, _ = self._req("DELETE", "/api/users/admin", cookie=sid)
+        self.assertEqual(code, 404)  # local users protected
+        # failover: add vlan+pppoe channels
+        code, body, _ = self._req("PUT", "/api/failover", {"channels": [
+            {"name": "A", "type": "vlan", "parent": "eth0", "vlan_id": 100,
+             "priority": 0},
+            {"name": "B", "type": "pppoe", "parent": "eth0", "user": "u",
+             "iface": "ppp1", "priority": 50},
+        ]}, cookie=sid)
+        self.assertEqual(code, 200, body)
+        code, fo, _ = self._req("GET", "/api/failover", cookie=sid)
+        ifaces = {c["iface"] for c in fo["channels"]}
+        self.assertIn("eth0.100", ifaces)
+        self.assertIn("ppp1", ifaces)
+        self.assertTrue(all("_pw" not in c for c in fo["channels"]))
+        # apply (sim) includes failover provisioning
+        code, body, _ = self._req("POST", "/api/apply", {}, cookie=sid)
+        self.assertEqual(code, 200)
+        self.assertTrue(body.get("ok"), body)
+        self.assertIn("failover", body["results"])
+
+
+class TestFailoverVlanPppoe(unittest.TestCase):
+    """Two providers over ONE physical interface: VLAN + PPPoE channels."""
+
+    def setUp(self) -> None:
+        from fw import failover as fo_mod
+        self.db_path = os.path.join(_TMP, f"t7-{self._testMethodName}.db")
+        self.store = Store(path=self.db_path)
+        self.fo = fo_mod.FailoverManager(
+            self.store,
+            pinger=lambda iface, target: True,
+            route_setter=lambda iface, gw: None,
+        )
+
+    def test_vlan_channel_normalized(self):
+        self.fo.configure({"channels": [
+            {"name": "ISP-A", "type": "vlan", "parent": "eth0", "vlan_id": 100,
+             "priority": 0},
+            {"name": "ISP-B", "type": "pppoe", "parent": "eth0", "user": "u1",
+             "iface": "ppp1", "priority": 50},
+        ]})
+        st = self.fo.status()
+        chans = {c["name"]: c for c in st["channels"]}
+        self.assertEqual(chans["ISP-A"]["iface"], "eth0.100")
+        self.assertEqual(chans["ISP-A"]["type"], "vlan")
+        self.assertEqual(chans["ISP-B"]["type"], "pppoe")
+        self.assertEqual(chans["ISP-B"]["iface"], "ppp1")
+
+    def test_vlan_validation(self):
+        with self.assertRaises(ValueError):
+            self.fo.configure({"channels": [
+                {"name": "bad", "type": "vlan", "parent": "eth0", "vlan_id": 9999}]})
+        with self.assertRaises(ValueError):
+            self.fo.configure({"channels": [
+                {"name": "bad", "type": "vlan", "parent": "", "vlan_id": 10}]})
+
+    def test_pppoe_requires_user(self):
+        with self.assertRaises(ValueError):
+            self.fo.configure({"channels": [
+                {"name": "bad", "type": "pppoe", "parent": "eth0"}]})
+
+    def test_password_not_exposed_but_persists(self):
+        self.fo.configure({"channels": [
+            {"name": "B", "type": "pppoe", "parent": "eth0", "user": "u1",
+             "_pw": "secret", "iface": "ppp1"}]})
+        st = self.fo.status()
+        self.assertNotIn("_pw", st["channels"][0])
+        self.assertTrue(st["channels"][0]["pw_set"])
+        # re-save without password -> kept
+        self.fo.configure({"channels": [
+            {"name": "B", "type": "pppoe", "parent": "eth0", "user": "u1",
+             "iface": "ppp1", "priority": 0}]})
+        cfg = self.store.get_setting("failover")
+        self.assertEqual(cfg["channels"][0]["_pw"], "secret")
+
+    def test_provision_sim(self):
+        self.fo.configure({"channels": [
+            {"name": "A", "type": "vlan", "parent": "eth0", "vlan_id": 5},
+            {"name": "B", "type": "pppoe", "parent": "eth0", "user": "u",
+             "iface": "ppp1"}]})
+        res = self.fo.provision()
+        self.assertEqual(res["errors"], [])
+        self.assertEqual(len(res["created"]), 2)
+        self.assertTrue(any("vlan 5 on eth0" in c for c in res["created"]),
+                        res["created"])
+        self.assertTrue(any("pppoe" in c for c in res["created"]),
+                        res["created"])
+        events = [e["message"] for e in self.store.list_events(kind="failover")]
+        self.assertTrue(any("pppoe peer" in e for e in events), events)
+
+
+class TestContent(unittest.TestCase):
+    """DNS content filter: parsing, matching, groups, sinkhole."""
+
+    def setUp(self) -> None:
+        from fw import content as content_mod
+        self.content_mod = content_mod
+        self.db_path = os.path.join(_TMP, f"t8-{self._testMethodName}.db")
+        self.store = Store(path=self.db_path)
+        self.cf = content_mod.ContentFilter(self.store)
+
+    def test_parse_query(self):
+        # handcrafted A query for example.com
+        q = bytes.fromhex("abcd01000001000000000000") \
+            + b"\x07example\x03com\x00" + bytes.fromhex("00010001")
+        parsed = self.content_mod.parse_query(q)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["qname"], "example.com")
+        self.assertEqual(parsed["qtype"], 1)
+        self.assertEqual(parsed["id"], 0xABCD)
+
+    def test_sinkhole_a(self):
+        q = bytes.fromhex("abcd01000001000000000000") \
+            + b"\x07example\x03com\x00" + bytes.fromhex("00010001")
+        parsed = self.content_mod.parse_query(q)
+        resp = self.content_mod.build_sinkhole(parsed)
+        self.assertEqual(resp[:2], b"\xab\xcd")
+        # QR bit set, rcode 0, ANCOUNT 1
+        flags = int.from_bytes(resp[2:4], "big")
+        self.assertTrue(flags & 0x8000)
+        self.assertEqual(flags & 0xF, 0)
+        self.assertEqual(int.from_bytes(resp[6:8], "big"), 1)
+        self.assertEqual(resp[-4:], b"\x00\x00\x00\x00")  # 0.0.0.0
+
+    def test_match_domain(self):
+        m = self.content_mod.match_domain
+        self.assertEqual(m("sub.example.com", ["example.com"]), "example.com")
+        self.assertEqual(m("example.com", ["example.com"]), "example.com")
+        self.assertIsNone(m("notexample.com", ["example.com"]))
+        self.assertEqual(m("a.b.ru", ["*.b.ru"]), "*.b.ru")
+
+    def test_group_crud_and_lookup(self):
+        gid = self.store.add_content_group("Тест")
+        self.store.set_content_domains(gid, ["example.com", "EXAMPLE.ru", ""])
+        groups = self.store.list_content_groups()
+        self.assertEqual(groups[0]["count"], 2)
+        # enabled -> blocks
+        group = self.cf._lookup("www.example.com")
+        self.assertEqual(group, "Тест")
+        self.assertIsNone(self.cf._lookup("google.com"))
+        # disabled -> no block (reload pattern cache)
+        self.store.update_content_group(gid, enabled=0)
+        self.cf._load_patterns(force=True)
+        self.assertIsNone(self.cf._lookup("www.example.com"))
+
+    def test_handle_blocked(self):
+        gid = self.store.add_content_group("G")
+        self.store.set_content_domains(gid, ["bad.com"])
+        q = bytes.fromhex("123401000001000000000000") \
+            + b"\x03bad\x03com\x00" + bytes.fromhex("00010001")
+        resp = self.cf.handle(q)
+        self.assertIsNotNone(resp)
+        self.assertEqual(int.from_bytes(resp[6:8], "big"), 1)  # answer present
+        st = self.cf.status()
+        self.assertEqual(st["stats"]["blocked"], 1)
+        self.assertEqual(st["stats"]["by_group"]["G"], 1)
+
+    def test_presets(self):
+        self.assertIn("ads", self.content_mod.PRESETS)
+        self.assertIn("social", self.content_mod.PRESETS)
+        p = self.content_mod.PRESETS["ads"]
+        gid = self.store.add_content_group(p["name"], builtin=True)
+        self.store.set_content_domains(gid, p["domains"])
+        self.assertEqual(self.store.list_content_groups()[0]["count"],
+                         len(set(p["domains"])))
+
+    def test_dns_server_lifecycle(self):
+        port = 15354  # high port, no root needed
+        self.store.set_setting("content", {
+            "enabled": True, "upstream": ["127.0.0.1:1"], "port": port,
+            "redirect": False})
+        ok, msg = self.cf.start()
+        self.assertTrue(ok, msg)
+        self.assertTrue(self.cf.status()["running"])
+        ok, _ = self.cf.restart()
+        self.assertTrue(ok)
+        ok, _ = self.cf.stop()
+        self.assertTrue(ok)
+        self.assertFalse(self.cf.status()["running"])
+
+
+class TestLdap(unittest.TestCase):
+    def setUp(self) -> None:
+        from fw import ldap as ldap_mod
+        self.ldap_mod = ldap_mod
+        self.db_path = os.path.join(_TMP, f"t9-{self._testMethodName}.db")
+        self.store = Store(path=self.db_path)
+        self.auth = ldap_mod.LdapAuth(self.store)
+
+    def test_escape_filter(self):
+        self.assertEqual(self.ldap_mod.escape_filter("a*b"),
+                         "a\\2ab")
+        self.assertIn("\\28", self.ldap_mod.escape_filter("(x)"))
+
+    def test_upsert_and_list(self):
+        self.store.upsert_ldap_user("john", role="admin")
+        self.store.upsert_ldap_user("mary", role="user")
+        users = {u["username"]: u for u in self.store.list_users()}
+        self.assertEqual(users["john"]["source"], "ldap")
+        self.assertEqual(users["john"]["role"], "admin")
+        self.assertIn("admin", users)  # local admin untouched
+        # re-sync changes role
+        self.store.upsert_ldap_user("john", role="user")
+        users = {u["username"]: u for u in self.store.list_users()}
+        self.assertEqual(users["john"]["role"], "user")
+        # remove
+        self.assertTrue(self.store.remove_ldap_user("john"))
+        self.assertFalse(self.store.remove_ldap_user("admin"))  # local protected
+
+    def test_is_admin_group_match(self):
+        cfg = {"admin_group": "CN=FWGate-Admins,CN=Users,DC=d,DC=l"}
+        self.assertTrue(self.auth._is_admin(
+            cfg, ["CN=FWGate-Admins,CN=Users,DC=d,DC=l"], "CN=x"))
+        self.assertTrue(self.auth._is_admin(
+            cfg, ["cn=fwgate-admins,cn=users,dc=d,dc=l"], "CN=x"))
+        self.assertFalse(self.auth._is_admin(
+            cfg, ["CN=Other,CN=Users,DC=d,DC=l"], "CN=x"))
+        # bare CN config
+        self.assertTrue(self.auth._is_admin(
+            {"admin_group": "FWGate-Admins"},
+            ["CN=FWGate-Admins,OU=g,DC=d,DC=l"], "CN=x"))
+        # no group configured -> everyone admin
+        self.assertTrue(self.auth._is_admin({}, [], "CN=x"))
+
+    def test_authenticate_without_server_is_fatal(self):
+        self.store.set_setting("ldap", {
+            "enabled": True, "server": "ldap://127.0.0.1:1",
+            "bind_dn": "cn=x", "bind_pass": "y", "base_dn": "dc=l",
+            "timeout": 1, "fallback_local": True})
+        r = self.auth.authenticate("john", "pw")
+        self.assertFalse(r["ok"])
+        self.assertTrue(r["fatal"])  # server unreachable -> fallback allowed
+
+    def test_authenticate_rejects_bad_username(self):
+        self.store.set_setting("ldap", {"enabled": True})
+        r = self.auth.authenticate("bad user*", "pw")
+        self.assertFalse(r["ok"])
+        self.assertFalse(r["fatal"])
+
+    def test_status_shape(self):
+        st = self.auth.status()
+        self.assertIn("available", st)
+        self.assertIn("enabled", st)
+        self.assertIn("last_sync", st)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

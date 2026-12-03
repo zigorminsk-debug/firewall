@@ -19,7 +19,8 @@ CREATE TABLE IF NOT EXISTS users (
   salt TEXT NOT NULL,
   hash TEXT NOT NULL,
   role TEXT NOT NULL DEFAULT 'admin',
-  created INTEGER NOT NULL
+  created INTEGER NOT NULL,
+  source TEXT NOT NULL DEFAULT 'local'
 );
 CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
@@ -89,6 +90,20 @@ CREATE TABLE IF NOT EXISTS attempts (
 );
 CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts DESC);
 CREATE INDEX IF NOT EXISTS idx_attempts_ip ON attempts(ip, ts);
+CREATE TABLE IF NOT EXISTS content_groups (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT UNIQUE NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  builtin INTEGER NOT NULL DEFAULT 0,
+  created INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS content_domains (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  group_id INTEGER NOT NULL,
+  pattern TEXT NOT NULL,
+  UNIQUE(group_id, pattern)
+);
+CREATE INDEX IF NOT EXISTS idx_content_domains_group ON content_domains(group_id);
 """
 
 
@@ -105,8 +120,15 @@ class Store:
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(SCHEMA)
+        self._migrate()
         self._init_settings()
         self._init_admin()
+
+    def _migrate(self) -> None:
+        cols = [r["name"] for r in self.db.execute("PRAGMA table_info(users)").fetchall()]
+        if "source" not in cols:
+            self.db.execute("ALTER TABLE users ADD COLUMN source TEXT NOT NULL DEFAULT 'local'")
+            self.db.commit()
 
     # ---------- generic ----------
     def _init_settings(self) -> None:
@@ -336,6 +358,84 @@ class Store:
             cur = self.db.execute("DELETE FROM peers WHERE id=?", (pid,))
             self.db.commit()
             return cur.rowcount > 0
+
+    # ---------- ldap users ----------
+    def upsert_ldap_user(self, username: str, role: str = "admin") -> None:
+        """Create/refresh a shadow user authenticated via LDAP (no local password)."""
+        with self._lock:
+            row = self.db.execute("SELECT id, source FROM users WHERE username=?",
+                                  (username,)).fetchone()
+            if row is None:
+                self.db.execute(
+                    "INSERT INTO users(username,salt,hash,role,created,source) "
+                    "VALUES(?,?,?,?,?,?)",
+                    (username, "", "", role, int(time.time()), "ldap"))
+            elif row["source"] == "ldap":
+                self.db.execute("UPDATE users SET role=? WHERE id=?", (role, row["id"]))
+            self.db.commit()
+
+    def list_users(self) -> list[dict]:
+        return [dict(r) for r in self.db.execute(
+            "SELECT id, username, role, created, source FROM users ORDER BY id").fetchall()]
+
+    def remove_ldap_user(self, username: str) -> bool:
+        with self._lock:
+            cur = self.db.execute(
+                "DELETE FROM users WHERE username=? AND source='ldap'", (username,))
+            self.db.commit()
+            return cur.rowcount > 0
+
+    # ---------- content filter groups ----------
+    def list_content_groups(self) -> list[dict]:
+        groups = [dict(r) for r in self.db.execute(
+            "SELECT * FROM content_groups ORDER BY builtin DESC, name").fetchall()]
+        doms = self.db.execute(
+            "SELECT group_id, pattern FROM content_domains ORDER BY pattern").fetchall()
+        by_group: dict[int, list[str]] = {}
+        for d in doms:
+            by_group.setdefault(d["group_id"], []).append(d["pattern"])
+        for g in groups:
+            g["domains"] = by_group.get(g["id"], [])
+            g["count"] = len(g["domains"])
+        return groups
+
+    def add_content_group(self, name: str, builtin: bool = False) -> int:
+        with self._lock:
+            cur = self.db.execute(
+                "INSERT INTO content_groups(name,builtin,created) VALUES(?,?,?)",
+                (name, 1 if builtin else 0, int(time.time())))
+            self.db.commit()
+            return int(cur.lastrowid)
+
+    def update_content_group(self, gid: int, *, name: str | None = None,
+                             enabled: int | None = None) -> None:
+        with self._lock:
+            if name is not None:
+                self.db.execute("UPDATE content_groups SET name=? WHERE id=?", (name, gid))
+            if enabled is not None:
+                self.db.execute("UPDATE content_groups SET enabled=? WHERE id=?",
+                                (1 if enabled else 0, gid))
+            self.db.commit()
+
+    def delete_content_group(self, gid: int) -> None:
+        with self._lock:
+            self.db.execute("DELETE FROM content_domains WHERE group_id=?", (gid,))
+            self.db.execute("DELETE FROM content_groups WHERE id=?", (gid,))
+            self.db.commit()
+
+    def set_content_domains(self, gid: int, domains: list[str]) -> None:
+        with self._lock:
+            self.db.execute("DELETE FROM content_domains WHERE group_id=?", (gid,))
+            seen = set()
+            for d in domains:
+                d = d.strip().lower().rstrip(".")
+                if not d or d in seen:
+                    continue
+                seen.add(d)
+                self.db.execute(
+                    "INSERT OR IGNORE INTO content_domains(group_id,pattern) VALUES(?,?)",
+                    (gid, d))
+            self.db.commit()
 
     # ---------- events / attempts ----------
     def event(self, kind: str, message: str, src_ip: str = "") -> None:

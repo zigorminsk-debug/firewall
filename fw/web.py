@@ -14,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from . import config, failover, nft, pppoe, protect, system, traffic, update, wg, wlan
+from . import config, content, failover, ldap, nft, pppoe, protect, system, traffic, update, wg, wlan
 from .store import Store
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -60,6 +60,8 @@ class App:
         )
         self.wlan = wlan.WlanManager(self.store, on_change=self.mark_dirty)
         self.fo = failover.FailoverManager(self.store)
+        self.ldap = ldap.LdapAuth(self.store)
+        self.content = content.ContentFilter(self.store)
         self.update_info: dict = {}   # cached GitHub release check
         self.dirty = False  # config changed since last apply
         self._lock = threading.Lock()
@@ -68,6 +70,10 @@ class App:
     def start_background(self) -> None:
         self.protect.start()
         self.fo.start()
+        if (self.store.get_setting("content") or {}).get("enabled"):
+            ok, msg = self.content.start()
+            if not ok:
+                self.store.event("content", f"не удалось запустить: {msg}")
         t = threading.Thread(target=self._poll_loop, daemon=True, name="fwgate-poll")
         t.start()
         t2 = threading.Thread(target=self._update_loop, daemon=True, name="fwgate-update")
@@ -94,6 +100,11 @@ class App:
         results["tc"] = self.tc.apply()
         results["wg"] = self.vpnm.apply()
         results["wlan"] = self.wlan.apply()
+        prov = self.fo.provision()
+        results["failover"] = (not prov["errors"],
+                               ", ".join(prov["created"]) if prov["created"]
+                               else ("ок" if not prov["errors"]
+                                     else "; ".join(prov["errors"])[:200]))
         with self._lock:
             self.dirty = False
         return results
@@ -245,19 +256,41 @@ def api_login(h: Handler, m: re.Match, q: dict) -> None:
     ip = h._client_ip()
     if not user or not pw:
         return h._err("Введите логин и пароль")
-    # brute-force protection on the GUI itself
-    res = APP.protect.register_failure(ip, source="gui", reason="failed GUI login") \
-        if not APP.store.check_user(user, pw) else {"banned": False}
-    if res.get("banned"):
-        return h._err("Слишком много попыток входа — ваш IP временно заблокирован", 429)
-    if not APP.store.check_user(user, pw):
-        APP.store.event("login", f"Failed login for '{user}'", src_ip=ip)
-        return h._err("Неверный логин или пароль", 401)
+    # auth order: LDAP (if enabled) -> local fallback
+    auth_src = ""
+    if APP.ldap.enabled():
+        r = APP.ldap.authenticate(user, pw)
+        if r["ok"]:
+            auth_src = "ldap"
+            APP.store.upsert_ldap_user(user, role="admin" if r["admin"] else "user")
+        else:
+            fallback = bool(APP.ldap.cfg().get("fallback_local", True))
+            local_ok = APP.store.check_user(user, pw) if fallback else False
+            if not local_ok:
+                res = APP.protect.register_failure(ip, source="gui",
+                                                   reason="failed GUI login")
+                if res.get("banned"):
+                    return h._err("Слишком много попыток входа — ваш IP временно заблокирован", 429)
+                APP.store.event("login",
+                                f"Failed login for '{user}'"
+                                + (" (ldap unreachable)" if r.get("fatal") else " (ldap)"),
+                                src_ip=ip)
+                return h._err(r.get("reason") or "Неверный логин или пароль", 401)
+            auth_src = "local"
+    if not auth_src:
+        if not APP.store.check_user(user, pw):
+            res = APP.protect.register_failure(ip, source="gui",
+                                               reason="failed GUI login")
+            if res.get("banned"):
+                return h._err("Слишком много попыток входа — ваш IP временно заблокирован", 429)
+            APP.store.event("login", f"Failed login for '{user}'", src_ip=ip)
+            return h._err("Неверный логин или пароль", 401)
+        auth_src = "local"
     token = secrets.token_urlsafe(32)
     with _sess_lock:
         SESSIONS[token] = {"user": user, "ts": time.time()}
     APP.store.clear_attempts(ip)
-    APP.store.event("login", f"User '{user}' logged in", src_ip=ip)
+    APP.store.event("login", f"User '{user}' logged in ({auth_src})", src_ip=ip)
     resp = json.dumps({"ok": True, "user": user}).encode()
     h.send_response(200)
     h.send_header("Content-Type", "application/json")
@@ -677,6 +710,205 @@ def api_failover_switch(h: Handler, m: re.Match, q: dict) -> None:
     except Exception as e:  # noqa: BLE001
         return h._err(f"route error: {e}", 500)
     h._json(APP.fo.status())
+
+
+# ----- users (local + LDAP shadow) -----
+@route("GET", r"/api/users")
+def api_users(h: Handler, m: re.Match, q: dict) -> None:
+    h._json({"users": APP.store.list_users()})
+
+
+@route("DELETE", r"/api/users/(?P<username>[^/]+)")
+def api_users_del(h: Handler, m: re.Match, q: dict) -> None:
+    username = urllib.parse.unquote(m.group("username"))
+    if APP.store.remove_ldap_user(username):
+        APP.store.event("ldap", f"Пользователь '{username}' удалён из локальной базы")
+        h._json({"ok": True})
+    else:
+        h._err("Не найден LDAP-пользователь или это локальный аккаунт", 404)
+
+
+# ----- LDAP / Active Directory -----
+_LDAP_FIELDS = ("enabled", "server", "bind_dn", "bind_pass", "base_dn",
+                "user_filter", "upn_suffix", "admin_group", "sync_filter",
+                "sync_limit", "timeout", "fallback_local")
+
+
+@route("GET", r"/api/ldap")
+def api_ldap_get(h: Handler, m: re.Match, q: dict) -> None:
+    cfg = dict(APP.store.get_setting("ldap") or {})
+    cfg["bind_pass_set"] = bool(cfg.pop("bind_pass", None))  # never expose
+    h._json({"config": cfg, "status": APP.ldap.status()})
+
+
+@route("PUT", r"/api/ldap")
+def api_ldap_put(h: Handler, m: re.Match, q: dict) -> None:
+    body = h._body()
+    old = APP.store.get_setting("ldap") or {}
+    patch = {}
+    for k in _LDAP_FIELDS:
+        if k not in body:
+            continue
+        v = body[k]
+        if k in ("sync_limit", "timeout"):
+            patch[k] = max(1, int(v))
+        elif k in ("enabled", "fallback_local"):
+            patch[k] = bool(v)
+        else:
+            patch[k] = str(v)
+    if "bind_pass" in body and not str(body.get("bind_pass") or ""):
+        patch["bind_pass"] = old.get("bind_pass", "")  # blank = keep
+    cfg = {**old, **patch}
+    APP.store.set_setting("ldap", cfg)
+    APP.store.event("system", "LDAP settings updated"
+                    + (" (enabled)" if cfg.get("enabled") else " (disabled)"))
+    h._json({"ok": True})
+
+
+@route("POST", r"/api/ldap/test")
+def api_ldap_test(h: Handler, m: re.Match, q: dict) -> None:
+    h._json(APP.ldap.test())
+
+
+@route("POST", r"/api/ldap/sync")
+def api_ldap_sync(h: Handler, m: re.Match, q: dict) -> None:
+    res = APP.ldap.sync()
+    if res.get("ok"):
+        APP.store.event("ldap", f"Синхронизация AD: {res['synced']} польз., "
+                                f"{res.get('admins', 0)} админов"
+                        + (f", удалено {res['removed']}" if res.get("removed") else ""))
+    else:
+        APP.store.event("ldap", f"Синхронизация не удалась: {res.get('error', '')[:120]}")
+    h._json(res, 200 if res.get("ok") else 502)
+
+
+# ----- content filter (site categories) -----
+def _split_domains(raw) -> list[str]:
+    """Accept a list or a string with newlines/commas as separators."""
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        raw = re.split(r"[\n,;]+", raw)
+    return [str(d).strip() for d in raw if str(d).strip()]
+
+
+@route("GET", r"/api/content")
+def api_content_get(h: Handler, m: re.Match, q: dict) -> None:
+    h._json({
+        "config": APP.store.get_setting("content"),
+        "groups": APP.store.list_content_groups(),
+        "status": APP.content.status(),
+        "presets": sorted(content.PRESETS.keys()),
+    })
+
+
+@route("PUT", r"/api/content")
+def api_content_put(h: Handler, m: re.Match, q: dict) -> None:
+    body = h._body()
+    old = APP.store.get_setting("content") or {}
+    cfg = dict(old)
+    if "enabled" in body:
+        cfg["enabled"] = bool(body["enabled"])
+    if "redirect" in body:
+        cfg["redirect"] = bool(body["redirect"])
+    if "port" in body:
+        port = int(body["port"])
+        if not (1024 <= port <= 65535):
+            return h._err("Порт должен быть 1024–65535")
+        cfg["port"] = port
+    if "upstream" in body:
+        ups = [x.strip() for x in (body["upstream"]
+                                   if isinstance(body["upstream"], list)
+                                   else str(body["upstream"]).split(","))]
+        cfg["upstream"] = [u for u in ups if u] or ["1.1.1.1"]
+    APP.store.set_setting("content", cfg)
+    # (re)start or stop the DNS listener
+    if cfg.get("enabled"):
+        ok, msg = APP.content.restart()
+        if not ok:
+            APP.store.event("content", f"запуск не удался: {msg}")
+            return h._err(msg, 500)
+    else:
+        APP.content.stop()
+    if cfg.get("redirect"):
+        APP.mark_dirty()  # nft prerouting redirect rule
+    APP.store.event("system", "Content filter updated"
+                    + (" (enabled)" if cfg.get("enabled") else " (disabled)"))
+    h._json({"ok": True, "status": APP.content.status()})
+
+
+@route("POST", r"/api/content/groups")
+def api_content_group_add(h: Handler, m: re.Match, q: dict) -> None:
+    body = h._body()
+    name = str(body.get("name") or "").strip()
+    if not name:
+        return h._err("Укажите название группы")
+    try:
+        gid = APP.store.add_content_group(name)
+        APP.store.set_content_domains(gid, _split_domains(body.get("domains")))
+    except Exception as e:  # noqa: BLE001
+        return h._err(str(e))
+    APP.content._load_patterns(force=True)
+    APP.store.event("system", f"Группа контента '{name}' создана")
+    h._json({"ok": True, "id": gid})
+
+
+@route("PUT", r"/api/content/groups/(?P<gid>\d+)")
+def api_content_group_upd(h: Handler, m: re.Match, q: dict) -> None:
+    gid = int(m.group("gid"))
+    body = h._body()
+    try:
+        if "name" in body:
+            APP.store.update_content_group(gid, name=str(body["name"]).strip())
+        if "enabled" in body:
+            APP.store.update_content_group(gid, enabled=1 if body["enabled"] else 0)
+        if "domains" in body:
+            APP.store.set_content_domains(gid, _split_domains(body["domains"]))
+    except Exception as e:  # noqa: BLE001
+        return h._err(str(e))
+    APP.content._load_patterns(force=True)
+    h._json({"ok": True})
+
+
+@route("DELETE", r"/api/content/groups/(?P<gid>\d+)")
+def api_content_group_del(h: Handler, m: re.Match, q: dict) -> None:
+    gid = int(m.group("gid"))
+    APP.store.delete_content_group(gid)
+    APP.content._load_patterns(force=True)
+    APP.store.event("system", "Группа контента удалена")
+    h._json({"ok": True})
+
+
+@route("POST", r"/api/content/presets")
+def api_content_preset(h: Handler, m: re.Match, q: dict) -> None:
+    """Add a builtin category pack (ads/social/gambling/...) as a group."""
+    key = str(h._body().get("preset") or "")
+    preset = content.PRESETS.get(key)
+    if not preset:
+        return h._err("Неизвестный набор: " + key)
+    try:
+        gid = APP.store.add_content_group(preset["name"], builtin=True)
+        APP.store.set_content_domains(gid, preset["domains"])
+    except Exception as e:  # noqa: BLE001
+        return h._err(str(e))  # already exists
+    APP.content._load_patterns(force=True)
+    APP.store.event("system", f"Добавлен набор '{preset['name']}' "
+                              f"({len(preset['domains'])} доменов)")
+    h._json({"ok": True, "id": gid})
+
+
+@route("POST", r"/api/content/test")
+def api_content_test(h: Handler, m: re.Match, q: dict) -> None:
+    """Check which group (if any) blocks the given domain."""
+    domain = str(h._body().get("domain") or "").strip().lower().rstrip(".")
+    if not domain:
+        return h._err("Укажите домен")
+    for pattern, group in APP.content._load_patterns(force=True):
+        p = pattern.lower().strip().lstrip("*.").rstrip(".")
+        if p and (domain == p or domain.endswith("." + p)):
+            h._json({"blocked": True, "group": group, "pattern": pattern})
+            return
+    h._json({"blocked": False})
 
 
 # ----- self-update -----

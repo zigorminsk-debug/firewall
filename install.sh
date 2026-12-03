@@ -22,12 +22,13 @@ fi
 echo "==> FWGate installer (repo: $REPO)"
 
 # ---------- 1. system packages ----------
-echo "==> Установка пакетов (nftables, wireguard-tools, ppp, hostapd)…"
+echo "==> Установка пакетов (nftables, wireguard-tools, ppp, hostapd, ldap3)…"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq \
   nftables wireguard-tools wireguard iproute2 ppp hostapd qrencode \
-  curl python3 ca-certificates >/dev/null
+  curl python3 ca-certificates python3-ldap3 >/dev/null \
+  || apt-get install -y -qq python3-ldap3 >/dev/null || true  # optional (LDAP)
 
 # ---------- 2. fetch release ----------
 echo "==> Получение последнего релиза с GitHub…"
