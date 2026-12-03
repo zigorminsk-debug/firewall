@@ -78,6 +78,7 @@ jobs:
           Commit: ${GITHUB_SHA}
           Install: \`curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/install.sh | sudo bash\`"
             gh release create "$TAG" "fwgate-${TAG}.tar.gz" "fwgate-${TAG}.sha256" \
+              --target "$GITHUB_SHA" \
               --title "FWGate ${VERSION} (build #${BUILD})" \
               --notes "$NOTES"
           fi

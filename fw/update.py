@@ -153,21 +153,25 @@ def download_latest(dest: Optional[Path] = None) -> tuple[Optional[Path], dict]:
         return None, info
     if not info.get("update"):
         return None, info
-    # Prefer the packaged release asset (contains stamped build_info.json),
-    # fall back to GitHub's source tarball.
-    url, fname = info.get("asset_url"), info.get("asset_name", "fwgate.tar.gz")
-    if not url:
-        url = info.get("tarball_url")
-        fname = f"fwgate-{info['tag']}.tar.gz"
-    if not url:
+    # Try packaged release asset first (contains stamped build_info.json);
+    # fall back to GitHub's source tarball (codeload — fewer redirects).
+    candidates = []
+    if info.get("asset_url"):
+        candidates.append((info["asset_url"], info.get("asset_name") or "fwgate.tar.gz"))
+    if info.get("tarball_url"):
+        candidates.append((info["tarball_url"], f"fwgate-{info['tag']}-src.tar.gz"))
+    if not candidates:
         return None, {**info, "error": "no tarball in release"}
-    dest = dest or (Path(tempfile.gettempdir()) / fname)
-    try:
-        data = _http_get(url, timeout=60)
-        dest.write_bytes(data)
-        return dest, info
-    except Exception as e:  # noqa: BLE001
-        return None, {**info, "error": str(e)}
+    errors = []
+    for url, fname in candidates:
+        target = dest or (Path(tempfile.gettempdir()) / fname)
+        try:
+            data = _http_get(url, timeout=60)
+            target.write_bytes(data)
+            return target, info
+        except Exception as e:  # noqa: BLE001
+            errors.append(str(e))
+    return None, {**info, "error": "; ".join(errors)}
 
 
 def update() -> dict:
