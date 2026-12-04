@@ -33,6 +33,8 @@ DATA_DIR = pathlib.Path(os.environ.get("FWGATE_DATA") or (pathlib.Path(__file__)
 NFT_TABLE = "fw"
 NFT_SET_WHITELIST = "whitelist"
 NFT_SET_BLACKLIST = "blacklist"
+NFT_SET_GEOIP4 = "geoip4"
+NFT_SET_GEOIP6 = "geoip6"
 WG_CONF_PATH = pathlib.Path(os.environ.get("FWGATE_WG_CONF", "/etc/wireguard/wg0.conf"))
 PPPD_PEER_DIR = pathlib.Path(os.environ.get("FWGATE_PPP_DIR", "/etc/ppp/peers"))
 PPPD_SECRETS = pathlib.Path(os.environ.get("FWGATE_PPP_SECRETS", "/etc/ppp/chap-secrets"))
@@ -98,6 +100,16 @@ DEFAULT_SETTINGS: dict = {
         "upstream": ["1.1.1.1", "8.8.8.8"],
         "port": 5354,            # local DNS listener (LAN DNS redirected here)
         "redirect": True,        # nft: redirect LAN :53 -> filter
+        "bypass_guard": False,   # nft: block LAN DoT(853) + DoH provider IPs
+    },
+    # GeoIP: allow/block whole countries (WL/BL by country)
+    "geoip": {
+        "enabled": False,
+        "mode": "block",         # "block" = BL выбранных, "allow" = WL (только выбранные)
+        "countries": [],         # ISO 3166-1 alpha-2, lowercase: ["cn", "ru"]
+        "v6": True,              # also load IPv6 ranges
+        "source": "github",      # github (ipverse/country-ip-blocks) | ipdeny
+        "last_update": 0,
     },
 }
 

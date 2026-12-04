@@ -14,7 +14,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from . import config, content, failover, ldap, nft, pppoe, protect, system, traffic, update, wg, wlan
+from . import (config, content, failover, geoip, ldap, nft, pppoe, protect,
+               system, traffic, update, wg, wlan)
 from .store import Store
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -62,6 +63,7 @@ class App:
         self.fo = failover.FailoverManager(self.store)
         self.ldap = ldap.LdapAuth(self.store)
         self.content = content.ContentFilter(self.store)
+        self.geoip = geoip.GeoIpManager(self.store)
         self.update_info: dict = {}   # cached GitHub release check
         self.dirty = False  # config changed since last apply
         self._lock = threading.Lock()
@@ -397,7 +399,41 @@ def api_settings_put(h: Handler, m: re.Match, q: dict) -> None:
 
 # ----- firewall rules -----
 RULE_FIELDS = ("name", "enabled", "src_zone", "dst_zone", "src_addr", "dst_addr",
-               "proto", "dport", "action", "log", "nat", "nat_addr", "nat_port")
+               "proto", "dport", "action", "log", "nat", "nat_addr", "nat_port",
+               "schedule")
+
+_SCHEDULE_PRESETS = {
+    "work": {"days": [1, 2, 3, 4, 5], "from": "09:00", "to": "18:00"},
+    "night": {"days": [0, 1, 2, 3, 4, 5, 6], "from": "22:00", "to": "07:00"},
+    "weekend": {"days": [0, 6]},
+}
+
+
+def _clean_schedule(v) -> str:
+    """'' | preset name | dict/JSON -> canonical JSON ('' = always)."""
+    if v in (None, "", "always"):
+        return ""
+    if isinstance(v, str) and v in _SCHEDULE_PRESETS:
+        return json.dumps(_SCHEDULE_PRESETS[v])
+    if isinstance(v, str):
+        try:
+            v = json.loads(v)
+        except json.JSONDecodeError:
+            raise ValueError("Расписание: неверный формат") from None
+    if not isinstance(v, dict):
+        raise ValueError("Расписание: пусто или объект {days, from, to}")
+    days = v.get("days") or []
+    if not isinstance(days, list) or any(
+            not isinstance(d, int) or not 0 <= d <= 6 for d in days):
+        raise ValueError("Расписание: days — числа 0..6 (0 = вс)")
+    hm = re.compile(r"^\d{1,2}:\d{2}$")
+    fr, to = str(v.get("from") or ""), str(v.get("to") or "")
+    for t in (fr, to):
+        if t and not hm.match(t):
+            raise ValueError("Расписание: время в формате HH:MM")
+    if bool(fr) != bool(to):
+        raise ValueError("Расписание: укажите и начало, и конец")
+    return json.dumps({"days": sorted(set(days)), "from": fr, "to": to})
 
 
 def _clean_rule(body: dict) -> dict:
@@ -409,6 +445,8 @@ def _clean_rule(body: dict) -> dict:
                 out[k] = 1 if v in (1, True, "1", "true") else 0
             elif k == "nat_port":
                 out[k] = int(v or 0)
+            elif k == "schedule":
+                out[k] = _clean_schedule(v)
             else:
                 out[k] = str(v)
     if "name" in out and not out["name"].strip():
@@ -712,6 +750,64 @@ def api_failover_switch(h: Handler, m: re.Match, q: dict) -> None:
     h._json(APP.fo.status())
 
 
+# ----- GeoIP (country WL/BL) -----
+@route("GET", r"/api/geoip")
+def api_geoip_get(h: Handler, m: re.Match, q: dict) -> None:
+    h._json(APP.geoip.status())
+
+
+@route("PUT", r"/api/geoip")
+def api_geoip_put(h: Handler, m: re.Match, q: dict) -> None:
+    body = h._body()
+    old = APP.geoip.cfg()
+    cfg = dict(old)
+    if "enabled" in body:
+        cfg["enabled"] = bool(body["enabled"])
+    if "mode" in body:
+        mode = str(body["mode"])
+        if mode not in ("block", "allow"):
+            return h._err("Режим: block (BL) или allow (WL)")
+        cfg["mode"] = mode
+    if "v6" in body:
+        cfg["v6"] = bool(body["v6"])
+    if "source" in body:
+        src = str(body["source"])
+        if src not in ("github", "ipdeny"):
+            return h._err("Источник: github или ipdeny")
+        cfg["source"] = src
+    if "countries" in body:
+        raw = body["countries"]
+        if isinstance(raw, str):
+            raw = re.split(r"[\s,;]+", raw)
+        countries = sorted({str(c).strip().lower() for c in raw
+                            if str(c).strip()})
+        bad = [c for c in countries if not re.match(r"^[a-z]{2}$", c)]
+        if bad:
+            return h._err("Коды стран: ISO-2, напр. cn, de — " + ", ".join(bad))
+        cfg["countries"] = countries
+    APP.geoip._save_cfg(cfg)
+    changed = any(k in body for k in ("enabled", "mode", "countries", "v6"))
+    if changed:
+        APP.mark_dirty()
+        APP.store.event("system",
+                        f"GeoIP: режим {cfg.get('mode')}, "
+                        f"страны [{', '.join(cfg.get('countries') or []) or '—'}]"
+                        + (" включён" if cfg.get("enabled") else " выключен"))
+    h._json({"ok": True, "status": APP.geoip.status()})
+
+
+@route("POST", r"/api/geoip/update")
+def api_geoip_update(h: Handler, m: re.Match, q: dict) -> None:
+    body = h._body()
+    countries = body.get("countries")
+    if isinstance(countries, str):
+        countries = re.split(r"[\s,;]+", countries)
+    res = APP.geoip.update([str(c) for c in countries] if countries else None)
+    if res.get("ok"):
+        APP.mark_dirty()
+    h._json(res, 200 if res.get("ok") else 502)
+
+
 # ----- users (local + LDAP shadow) -----
 @route("GET", r"/api/users")
 def api_users(h: Handler, m: re.Match, q: dict) -> None:
@@ -811,6 +907,8 @@ def api_content_put(h: Handler, m: re.Match, q: dict) -> None:
         cfg["enabled"] = bool(body["enabled"])
     if "redirect" in body:
         cfg["redirect"] = bool(body["redirect"])
+    if "bypass_guard" in body:
+        cfg["bypass_guard"] = bool(body["bypass_guard"])
     if "port" in body:
         port = int(body["port"])
         if not (1024 <= port <= 65535):
@@ -830,8 +928,8 @@ def api_content_put(h: Handler, m: re.Match, q: dict) -> None:
             return h._err(msg, 500)
     else:
         APP.content.stop()
-    if cfg.get("redirect"):
-        APP.mark_dirty()  # nft prerouting redirect rule
+    if cfg.get("redirect") or cfg.get("bypass_guard"):
+        APP.mark_dirty()  # nft prerouting redirect / bypass-guard rules
     APP.store.event("system", "Content filter updated"
                     + (" (enabled)" if cfg.get("enabled") else " (disabled)"))
     h._json({"ok": True, "status": APP.content.status()})

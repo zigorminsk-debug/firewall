@@ -438,6 +438,30 @@ class TestApi(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertTrue(body.get("ok"), body)
         self.assertIn("failover", body["results"])
+        # geoip: get / put / ruleset emission
+        code, g, _ = self._req("GET", "/api/geoip", cookie=sid)
+        self.assertEqual(code, 200)
+        self.assertIn("catalog", g)
+        self.assertNotIn("bind_pass", g)  # sanity: shape check
+        code, _, _ = self._req("PUT", "/api/geoip",
+                               {"enabled": True, "mode": "block",
+                                "countries": ["cn"], "v6": False},
+                               cookie=sid)
+        self.assertEqual(code, 200)
+        code, _, _ = self._req("PUT", "/api/geoip",
+                               {"countries": ["BAD CODE"]}, cookie=sid)
+        self.assertEqual(code, 400)
+        # schedule on a rule
+        code, body, _ = self._req("POST", "/api/rules", {
+            "name": "sched", "action": "accept", "src_zone": "lan",
+            "dst_zone": "wan", "proto": "tcp", "dport": "80",
+            "schedule": "work"}, cookie=sid)
+        self.assertEqual(code, 200, body)
+        code, rs, _ = self._req("GET", "/api/ruleset", cookie=sid)
+        self.assertIn("meta hour", rs["ruleset"])
+        # reset geoip so later state is clean
+        self._req("PUT", "/api/geoip", {"enabled": False, "countries": []},
+                  cookie=sid)
 
 
 class TestFailoverVlanPppoe(unittest.TestCase):
@@ -663,6 +687,188 @@ class TestLdap(unittest.TestCase):
         self.assertIn("available", st)
         self.assertIn("enabled", st)
         self.assertIn("last_sync", st)
+
+
+class TestGeoip(unittest.TestCase):
+    """Country WL/BL: zone parsing, download (fake fetcher), nft emission."""
+
+    ZONE = b"# comment\n1.0.0.0/8\n1.0.0.0/8\n2.2.2.2\nnot-an-ip\n3.0.0.0/8\n"
+
+    def setUp(self) -> None:
+        from fw import geoip as gi_mod
+        self.gi_mod = gi_mod
+        self.db_path = os.path.join(_TMP, f"t10-{self._testMethodName}.db")
+        self.store = Store(path=self.db_path)
+        self.gm = gi_mod.GeoIpManager(self.store, fetcher=lambda url: self.ZONE)
+
+    def test_parse_zone(self):
+        cidrs = self.gi_mod.parse_zone(self.ZONE)
+        self.assertIn("1.0.0.0/8", cidrs)
+        self.assertIn("2.2.2.2/32", cidrs)   # bare IP
+        self.assertIn("3.0.0.0/8", cidrs)
+        self.assertEqual(len(cidrs), 3)       # deduped
+
+    def test_update_and_elements(self):
+        self.gm._save_cfg({"v6": False, "source": "github"})
+        res = self.gm.update(["cn", "de"])
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(len(res["downloaded"]), 2)
+        st = self.gm.status()
+        self.assertEqual(st["countries"], ["cn", "de"])
+        self.assertEqual(st["ranges_v4"], 3)
+        els = self.gm.elements()
+        self.assertEqual(len(els["v4"]), 3)
+
+    def test_update_rejects_bad_country(self):
+        res = self.gm.update(["CN1", "x"])
+        self.assertFalse(res["ok"])
+
+    def test_status_catalog(self):
+        st = self.gm.status()
+        self.assertIn("ru", st["catalog"])
+        self.assertIn("США", st["catalog"].values())
+        self.assertIn("mode", st)
+
+    def test_ruleset_block_mode(self):
+        from fw import nft as nft_mod
+        self.gm._save_cfg({"enabled": True, "mode": "block",
+                           "countries": ["cn"], "v6": False})
+        self.gm.update(["cn"])
+        self.store.set_setting("zones", {"wan": ["eth0"], "lan": ["eth1"],
+                                         "vpn": ["wg0"]})
+        mgr = nft_mod.NftManager(self.store)
+        text = mgr.build_ruleset()
+        self.assertIn("set geoip4", text)
+        self.assertIn("1.0.0.0/8", text)
+        # block mode: plain match, both directions, on WAN only
+        self.assertIn('iifname { "eth0" } ip saddr @geoip4 drop', text)
+        self.assertIn('oifname { "eth0" } ip daddr @geoip4 drop', text)
+        self.assertNotIn("!=", text.split("chain forward")[1].split("chain output")[0]
+                         .split("counter drop")[0])
+
+    def test_ruleset_allow_mode_wl(self):
+        from fw import nft as nft_mod
+        self.gm._save_cfg({"enabled": True, "mode": "allow",
+                           "countries": ["de"], "v6": False})
+        self.gm.update(["de"])
+        self.store.set_setting("zones", {"wan": ["eth0"], "lan": ["eth1"],
+                                         "vpn": ["wg0"]})
+        mgr = nft_mod.NftManager(self.store)
+        text = mgr.build_ruleset()
+        # WL mode: only listed countries pass, others dropped
+        self.assertIn('ip saddr != @geoip4 drop', text)
+        self.assertIn('ip daddr != @geoip4 drop', text)
+
+    def test_ruleset_disabled_no_rules(self):
+        from fw import nft as nft_mod
+        self.gm._save_cfg({"enabled": False, "countries": ["cn"], "v6": False})
+        mgr = nft_mod.NftManager(self.store)
+        text = mgr.build_ruleset()
+        self.assertNotIn("@geoip4 drop", text)
+
+
+class TestSchedule(unittest.TestCase):
+    """Rule schedules -> nft meta day/hour."""
+
+    def setUp(self) -> None:
+        from fw import nft as nft_mod
+        from fw import web  # _clean_schedule
+        self.nft_mod = nft_mod
+        self.web = web
+        self.db_path = os.path.join(_TMP, f"t11-{self._testMethodName}.db")
+        self.store = Store(path=self.db_path)
+        self.mgr = nft_mod.NftManager(self.store)
+
+    def test_expr_empty(self):
+        self.assertEqual(self.nft_mod.schedule_expr(""), "")
+        self.assertEqual(self.nft_mod.schedule_expr("garbage"), "")
+
+    def test_expr_workdays(self):
+        e = self.nft_mod.schedule_expr(
+            '{"days": [1,2,3,4,5], "from": "09:00", "to": "18:00"}')
+        self.assertIn('meta day { "Mon", "Tue", "Wed", "Thu", "Fri" }', e)
+        self.assertIn('meta hour "09:00" - "18:00"', e)
+
+    def test_expr_all_days_no_day_restriction(self):
+        e = self.nft_mod.schedule_expr(
+            '{"days": [0,1,2,3,4,5,6], "from": "22:00", "to": "07:00"}')
+        self.assertNotIn("meta day", e)
+        self.assertIn('meta hour "22:00" - "07:00"', e)
+
+    def test_clean_schedule_presets(self):
+        cs = self.web._clean_schedule
+        self.assertEqual(cs(""), "")
+        self.assertEqual(cs("always"), "")
+        self.assertIn('"days": [1, 2, 3, 4, 5]', cs("work"))
+        self.assertEqual(cs("weekend"), '{"days": [0, 6]}')
+        with self.assertRaises(ValueError):
+            cs("bogus-string")
+        with self.assertRaises(ValueError):
+            cs({"days": [9]})
+        with self.assertRaises(ValueError):
+            cs({"days": [1], "from": "9am", "to": "10am"})
+        with self.assertRaises(ValueError):
+            cs({"days": [1], "from": "09:00"})  # missing 'to'
+
+    def test_rule_with_schedule_in_ruleset(self):
+        self.store.set_setting("zones", {"wan": ["eth0"], "lan": ["eth1"],
+                                         "vpn": ["wg0"]})
+        self.store.add_rule({
+            "name": "work-hours", "action": "accept", "src_zone": "lan",
+            "dst_zone": "wan", "proto": "tcp", "dport": "443",
+            "schedule": self.web._clean_schedule("work")})
+        text = self.mgr.build_ruleset()
+        self.assertIn('meta day { "Mon", "Tue", "Wed", "Thu", "Fri" }', text)
+        self.assertIn('meta hour "09:00" - "18:00"', text)
+        # schedule goes before counter/action
+        for line in text.splitlines():
+            if "work-hours" in line or ("meta hour" in line and "443" in line):
+                self.assertLess(line.index("meta hour"), line.index("counter"))
+
+    def test_rule_schedule_roundtrip_api_clean(self):
+        data = self.web._clean_rule({"name": "t", "action": "drop",
+                                     "schedule": "night"})
+        self.assertIn("22:00", data["schedule"])
+
+
+class TestBypassGuard(unittest.TestCase):
+    """Content filter bypass protection: DoT(853) + DoH resolver IPs."""
+
+    def setUp(self) -> None:
+        from fw import nft as nft_mod
+        self.db_path = os.path.join(_TMP, f"t12-{self._testMethodName}.db")
+        self.store = Store(path=self.db_path)
+        self.mgr = nft_mod.NftManager(self.store)
+        self.store.set_setting("zones", {"wan": ["eth0"], "lan": ["eth1"],
+                                         "vpn": ["wg0"]})
+
+    def _text(self):
+        return self.mgr.build_ruleset()
+
+    def test_guard_off_by_default(self):
+        self.store.set_setting("content", {"enabled": True, "bypass_guard": False})
+        self.assertNotIn("dport 853", self._text())
+
+    def test_guard_on(self):
+        self.store.set_setting("content", {"enabled": True, "bypass_guard": True,
+                                           "redirect": False})
+        text = self._text()
+        self.assertIn('iifname { "eth1" } tcp dport 853 drop', text)
+        self.assertIn('iifname { "eth1" }} udp dport 853 drop'.replace("}}", "}"),
+                      text)
+        self.assertIn("1.1.1.1", text)
+        self.assertIn("8.8.8.8", text)
+
+    def test_guard_needs_content_enabled(self):
+        self.store.set_setting("content", {"enabled": False, "bypass_guard": True})
+        self.assertNotIn("dport 853", self._text())
+
+    def test_dns_redirect_still_works(self):
+        self.store.set_setting("content", {"enabled": True, "redirect": True,
+                                           "port": 5354, "bypass_guard": True})
+        text = self._text()
+        self.assertIn("redirect to :5354", text)
+        self.assertIn("dport 853", text)
 
 
 if __name__ == "__main__":

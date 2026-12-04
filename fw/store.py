@@ -41,7 +41,8 @@ CREATE TABLE IF NOT EXISTS rules (
   log INTEGER NOT NULL DEFAULT 0,
   nat TEXT NOT NULL DEFAULT 'none',
   nat_addr TEXT NOT NULL DEFAULT '',
-  nat_port INTEGER NOT NULL DEFAULT 0
+  nat_port INTEGER NOT NULL DEFAULT 0,
+  schedule TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS qos (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -128,7 +129,10 @@ class Store:
         cols = [r["name"] for r in self.db.execute("PRAGMA table_info(users)").fetchall()]
         if "source" not in cols:
             self.db.execute("ALTER TABLE users ADD COLUMN source TEXT NOT NULL DEFAULT 'local'")
-            self.db.commit()
+        rcols = [r["name"] for r in self.db.execute("PRAGMA table_info(rules)").fetchall()]
+        if "schedule" not in rcols:
+            self.db.execute("ALTER TABLE rules ADD COLUMN schedule TEXT NOT NULL DEFAULT ''")
+        self.db.commit()
 
     # ---------- generic ----------
     def _init_settings(self) -> None:
@@ -195,7 +199,8 @@ class Store:
 
     # ---------- rules ----------
     RULE_COLS = ("name", "enabled", "pos", "src_zone", "dst_zone", "src_addr", "dst_addr",
-                 "proto", "dport", "action", "log", "nat", "nat_addr", "nat_port")
+                 "proto", "dport", "action", "log", "nat", "nat_addr", "nat_port",
+                 "schedule")
 
     def list_rules(self) -> list[dict]:
         rows = self.db.execute("SELECT * FROM rules ORDER BY pos, id").fetchall()

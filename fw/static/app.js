@@ -220,7 +220,8 @@ async function renderRules(c) {
     <td class="muted right">${i + 1}</td>
     <td><b>${esc(r.name)}</b></td>
     <td><span class="pill ${r.action === "accept" ? "accept" : "drop"}">${r.action}</span>
-        ${r.log ? '<span class="badge muted" title="логировать">📝</span>' : ""}</td>
+        ${r.log ? '<span class="badge muted" title="логировать">📝</span>' : ""}
+        ${r.schedule ? `<span class="badge muted" title="расписание: ${esc(r.schedule)}">🕐</span>` : ""}</td>
     <td class="mono">${esc(r.src_zone)}${r.src_addr ? " · " + esc(r.src_addr) : ""}</td>
     <td class="mono">${esc(r.dst_zone)}${r.dst_addr ? " · " + esc(r.dst_addr) : ""}</td>
     <td class="mono">${esc(r.proto)}${r.dport ? ":" + esc(r.dport) : ""}</td>
@@ -278,6 +279,15 @@ window.editRule = function (r) {
       <option value="0" ${!r.log ? "selected" : ""}>нет</option><option value="1" ${r.log ? "selected" : ""}>да</option></select></div>
     <div class="field"><label>Включено</label><select id="f-enabled">
       <option value="1" ${r.enabled ? "selected" : ""}>да</option><option value="0" ${!r.enabled ? "selected" : ""}>нет</option></select></div>
+    <div class="field"><label>Расписание</label>
+      <select id="f-sched" onchange="schedChanged()">${schedOpts(r.schedule)}</select></div>
+    <div class="field" id="f-sched-custom" style="display:${schedKey(r.schedule) === "custom" ? "grid" : "none"};grid-template-columns:1fr 1fr;gap:6px">
+      <label style="grid-column:1/-1;font-size:12px;opacity:.8">Дни недели и часы (правило действует только в это время)</label>
+      ${[["1","Пн"],["2","Вт"],["3","Ср"],["4","Чт"],["5","Пт"],["6","Сб"],["0","Вс"]].map(([v,l]) =>
+        `<label style="font-size:12px"><input type="checkbox" class="sc-day" value="${v}" ${schedDays(r.schedule).includes(parseInt(v,10)) ? "checked" : ""}> ${l}</label>`).join("")}
+      <label style="font-size:12px">С <input id="f-sfrom" type="time" value="${esc(schedFrom(r.schedule) || "09:00")}" style="width:95px"></label>
+      <label style="font-size:12px">По <input id="f-sto" type="time" value="${esc(schedTo(r.schedule) || "18:00")}" style="width:95px"></label>
+    </div>
   </div>
   <div class="form-actions">
     <button class="btn" onclick="closeModal()">Отмена</button>
@@ -287,6 +297,37 @@ window.editRule = function (r) {
 function zoneSel(v) {
   return ["any","wan","lan","vpn"].map(z => `<option value="${z}" ${v === z ? "selected" : ""}>${z === "any" ? "любая" : z}</option>`).join("");
 }
+/* schedule helpers (0=Sun..6=Sat, same as nft meta day) */
+const SCHED_PRESETS = {
+  work: { days: [1,2,3,4,5], from: "09:00", to: "18:00" },
+  night: { days: [0,1,2,3,4,5,6], from: "22:00", to: "07:00" },
+  weekend: { days: [0,6] },
+};
+function schedParse(raw) {
+  if (!raw) return null;
+  try { return typeof raw === "string" ? JSON.parse(raw) : raw; } catch (e) { return null; }
+}
+function schedKey(raw) {
+  const s = schedParse(raw);
+  if (!s) return "always";
+  const j = JSON.stringify(s);
+  for (const [k, p] of Object.entries(SCHED_PRESETS))
+    if (j === JSON.stringify(p)) return k;
+  return "custom";
+}
+function schedOpts(raw) {
+  const cur = schedKey(raw);
+  return [["always","всегда"],["work","будни 9:00–18:00"],["night","ночь 22:00–07:00"],
+          ["weekend","выходные"],["custom","свой…"]]
+    .map(([v,l]) => `<option value="${v}" ${cur === v ? "selected" : ""}>${l}</option>`).join("");
+}
+function schedDays(raw) { const s = schedParse(raw); return (s && s.days) || []; }
+function schedFrom(raw) { const s = schedParse(raw); return (s && s.from) || ""; }
+function schedTo(raw) { const s = schedParse(raw); return (s && s.to) || ""; }
+window.schedChanged = function () {
+  const el = $("#f-sched-custom");
+  if (el) el.style.display = $("#f-sched").value === "custom" ? "grid" : "none";
+};
 window.saveRule = async function (id) {
   const body = {
     name: $("#f-name").value.trim(),
@@ -298,6 +339,15 @@ window.saveRule = async function (id) {
     nat_port: parseInt(($("#f-nat_port") && $("#f-nat_port").value) || 0, 10),
     log: parseInt($("#f-log").value, 10), enabled: parseInt($("#f-enabled").value, 10),
   };
+  const sk = $("#f-sched").value;
+  if (sk === "custom") {
+    const days = [...document.querySelectorAll(".sc-day:checked")].map(x => parseInt(x.value, 10));
+    body.schedule = { days, from: $("#f-sfrom").value, to: $("#f-sto").value };
+  } else if (sk !== "always") {
+    body.schedule = sk;  // preset name — server expands
+  } else {
+    body.schedule = "";
+  }
   try {
     await api(id ? "PUT" : "POST", id ? `/api/rules/${id}` : "/api/rules", body);
     closeModal(); toast("Сохранено — не забудьте «Применить»", "ok"); setDirty(true); render();
@@ -446,8 +496,79 @@ async function renderProtection(c) {
   <div class="card" style="padding:6px 10px">
     <h3 style="padding:10px 8px 0">Белый список</h3>
     <table><thead><tr><th>IP/CIDR</th><th>Комментарий</th><th>Добавлен</th><th></th></tr></thead>
-      <tbody>${wlRows || `<tr><td colspan="4" class="empty">пусто</td></tr>`}</tbody></table></div>`;
+      <tbody>${wlRows || `<tr><td colspan="4" class="empty">пусто</td></tr>`}</tbody></table></div>
+  ${geoipCard(await api("GET", "/api/geoip"))}`;
 }
+function geoipCard(g) {
+  const sel = new Set(g.countries || []);
+  const opts = Object.entries(g.catalog || {}).map(([cc, name]) =>
+    `<option value="${cc}" ${sel.has(cc) ? "selected" : ""}>${esc(cc.toUpperCase())} — ${esc(name)}</option>`).join("");
+  const pc = (g.per_country || []).map(x =>
+    `<tr><td class="mono">${esc(x.cc.toUpperCase())}</td><td>${esc(x.name)}</td>
+     <td class="mono">${x.v4}</td><td class="mono">${x.v6}</td>
+     <td>${x.ok ? '<span class="badge ok">ok</span>' : '<span class="badge err">нет данных</span>'}</td></tr>`).join("");
+  return `
+  <div class="card" style="margin-top:16px">
+    <h3>🌍 GeoIP — белый/чёрный список по странам</h3>
+    <div class="section-note" style="margin:6px 0 10px">Загрузка диапазонов IP стран и
+      фильтрация трафика <b>от/к целым странам</b> в nftables.
+      Режим <b>WL (allow)</b> — пускать <i>только</i> выбранные страны (вход и выход);
+      <b>BL (block)</b> — блокировать выбранные. Диапазоны скачиваются вручную кнопкой ниже.</div>
+    <div class="form-grid">
+      <div class="field"><label>Включить</label>
+        <label class="tgl"><input id="gi-en" type="checkbox" ${g.enabled ? "checked" : ""}><i></i></label></div>
+      <div class="field"><label>Режим</label>
+        <select id="gi-mode">
+          <option value="block" ${g.mode === "block" ? "selected" : ""}>BL — блокировать выбранные</option>
+          <option value="allow" ${g.mode === "allow" ? "selected" : ""}>WL — разрешить только выбранные</option>
+        </select></div>
+      <div class="field"><label>Источник</label>
+        <select id="gi-src">
+          <option value="github" ${g.source === "github" ? "selected" : ""}>GitHub (ipverse)</option>
+          <option value="ipdeny" ${g.source === "ipdeny" ? "selected" : ""}>ipdeny.com</option>
+        </select></div>
+      <div class="field"><label>IPv6-диапазоны</label>
+        <label class="tgl"><input id="gi-v6" type="checkbox" ${g.v6 ? "checked" : ""}><i></i></label></div>
+      <div class="field full"><label>Страны (ISO-коды, можно несколько)</label>
+        <select id="gi-cc" multiple size="8" style="width:100%">${opts}</select></div>
+      <div class="field"><label>Или вручную (через запятую, приоритет)</label>
+        <input id="gi-cc-manual" placeholder="cn, ru, ua" value=""></div>
+      <div class="field" style="display:flex;align-items:flex-end;gap:8px">
+        <button class="btn primary" onclick="giSave()">Сохранить</button>
+        <button class="btn" onclick="giUpdate()">📥 Скачать диапазоны</button></div>
+    </div>
+    <div class="stat-sub" style="margin-top:8px">
+      Загружено: <b>${g.ranges_v4}</b> IPv4 / <b>${g.ranges_v6}</b> IPv6 диапазонов ·
+      обновлено: <b>${g.last_update ? fmtTime(g.last_update) : "—"}</b>
+      ${g.last_error ? `<div style="color:var(--err)">Ошибка: ${esc(g.last_error)}</div>` : ""}</div>
+    ${pc ? `<table style="margin-top:8px"><thead><tr><th>Код</th><th>Страна</th><th>IPv4</th><th>IPv6</th><th></th></tr></thead>
+      <tbody>${pc}</tbody></table>` : ""}
+  </div>`;
+}
+window.giSave = async function () {
+  const manual = $("#gi-cc-manual").value.trim();
+  const selected = [...$("#gi-cc").selectedOptions].map(o => o.value);
+  const countries = manual ? manual.split(/[\s,;]+/).filter(Boolean) : selected;
+  try {
+    await api("PUT", "/api/geoip", {
+      enabled: $("#gi-en").checked, mode: $("#gi-mode").value,
+      source: $("#gi-src").value, v6: $("#gi-v6").checked, countries,
+    });
+    toast("GeoIP сохранён — нажмите ✅ Применить", "ok"); setDirty(true); render();
+  } catch (e) { toast(e.message, "err"); }
+};
+window.giUpdate = async function () {
+  const manual = $("#gi-cc-manual").value.trim();
+  const selected = [...$("#gi-cc").selectedOptions].map(o => o.value);
+  const countries = manual ? manual.split(/[\s,;]+/).filter(Boolean) : selected;
+  if (!countries.length) return toast("Выберите страны", "err");
+  toast("Скачиваю диапазоны…", "");
+  try {
+    const r = await api("POST", "/api/geoip/update", { countries });
+    const n = (r.downloaded || []).reduce((a, x) => a + x.ranges, 0);
+    toast(`Готово: ${n} диапазонов`, "ok"); setDirty(true); render();
+  } catch (e) { toast(e.message, "err"); render(); }
+};
 window.saveProt = async function () {
   const body = {
     enabled: parseInt($("#p-enabled").value, 10) === 1,
@@ -987,6 +1108,10 @@ async function renderContent(c) {
       <label class="tgl" style="vertical-align:middle"><input type="checkbox" ${cfg.redirect !== false ? "checked" : ""}
         onchange="cfRedirect(this.checked)"><i></i></label>
       <span class="stat-sub" style="margin-left:8px">LAN :53 → фильтр</span>
+      <div style="margin-top:8px">
+        <label class="tgl" style="vertical-align:middle"><input type="checkbox" ${cfg.bypass_guard ? "checked" : ""}
+          onchange="cfGuard(this.checked)"><i></i></label>
+        <span class="stat-sub" style="margin-left:8px">Защита от обхода (DoH/DoT)</span></div>
       <div class="stat-sub" style="margin-top:8px">После включения нажмите
       <b>✅ Применить</b> для обновления nft.</div></div>
     <div class="card"><h3>Проверка домена</h3>
@@ -1019,6 +1144,11 @@ window.cfToggle = async function (on) {
 };
 window.cfRedirect = async function (on) {
   try { await api("PUT", "/api/content", { redirect: on }); if (on) setDirty(true); toast("Сохранено", "ok"); }
+  catch (e) { toast(e.message, "err"); }
+};
+window.cfGuard = async function (on) {
+  try { await api("PUT", "/api/content", { bypass_guard: on }); if (on) setDirty(true);
+        toast(on ? "Обход DoH/DoT блокируется — ✅ Применить" : "Защита от обхода выключена", "ok"); }
   catch (e) { toast(e.message, "err"); }
 };
 window.cfSaveNet = async function () {
@@ -1215,6 +1345,8 @@ async function renderGuide(c) {
         в очереди: работают сверху вниз, двигайте ▲▼.</li>
       <li><b>NAT:</b> <i>masquerade</i> — общий выход в интернет; <i>snat</i> — фиксированный
         исходящий IP; <i>dnat</i> — порт-форвардинг: внешний адрес:порт → внутренний хост.</li>
+      <li><b>Расписание:</b> в редакторе правила выберите «будни 9–18», «ночь 22–7»,
+        «выходные» или свой интервал — правило сработает только в это время (часы сервера).</li>
       <li>Default-политика — <b>drop</b>. Белый список (Защита) имеет приоритет над правилами.</li>
       <li>Не забудьте <b>✅ Применить</b> — изменения вступают в силу только после apply.</li>
     </ol>
@@ -1297,6 +1429,10 @@ async function renderGuide(c) {
         автоматически получают политики зоны lan.</li>
       <li>Нужен пакет <span class="mono">hostapd</span> и режим AP в драйвере
         (проверка: <span class="mono">iw list | grep "AP"</span>).</li>
+      <li><b>🌍 GeoIP (WL/BL по странам)</b> — внизу страницы 🚧 Защита: выберите режим
+        (блокировать выбранные / пускать только выбранные), отметьте страны и нажмите
+        <b>📥 Скачать диапазоны</b>, затем <b>✅ Применить</b>. В режиме WL обязательно
+        скачайте IPv6-диапазоны, иначе IPv6 обходит фильтр (при включённом IPv6).</li>
     </ol>
   </div>
 
@@ -1311,8 +1447,9 @@ async function renderGuide(c) {
         (<span class="mono">example.com</span> покрывает и поддомены).</li>
       <li>Заблокированные домены отвечают <span class="mono">0.0.0.0</span>; последние
         блокировки — внизу страницы, все — в 📜 Журнал (тип <span class="pill">content</span>).</li>
-      <li>Проверить домен можно в карточке «Проверка домена». Если клиенты используют
-        DoH/DoT — отключите их в браузере/ОС, иначе фильтр обходится.</li>
+      <li>Проверить домен можно в карточке «Проверка домена». Включите
+        <b>защиту от обхода (DoH/DoT)</b> — nft заблокирует LAN-доступ к порту 853 и
+        известным DoH-резолверам, чтобы фильтр нельзя было обойти.</li>
     </ol>
   </div>
 

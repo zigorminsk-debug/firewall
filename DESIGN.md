@@ -126,7 +126,26 @@
 - Статистика (запросы/блоки по группам), последние блокировки, проверка
   домена из GUI, события типа `content` в журнале.
 
-### 2.4e LDAP / Active Directory (Windows Server)
+### 2.4e GeoIP: белый/чёрный список по странам
+- `fw/geoip.py`: скачивание per-country CIDR-файлов (ipverse/country-ip-blocks
+  через api.github.com или ipdeny), кэш в `data/geoip/{cc}.{v4,v6}.txt`,
+  `ipaddress.collapse_addresses` перед выдачей в nft.
+- Режимы: `block` (BL — drop трафика от/к выбранным странам) и `allow`
+  (WL — пускать только выбранные; fail-closed по IPv6: при пустом
+  наборе IPv6 весь WAN-IPv6 блокируется).
+- nft: наборы `geoip4`/`geoip6` (flags interval), правила в input и forward
+  (iifname/oifname WAN), whitelist-админы имеют приоритет.
+- API: GET/PUT `/api/geoip`, POST `/api/geoip/update` (загрузка), GUI —
+  карточка на странице «Защита».
+
+### 2.4f Расписание правил
+- Поле `rules.schedule` (JSON `{"days":[0..6],"from":"HH:MM","to":"HH:MM"}`,
+  0 = вс — как в `meta day` и JS `getDay()`), пресеты work/night/weekend.
+- nft: `meta day { … } meta hour "HH:MM" - "HH:MM"` перед counter/action;
+  требует ядра ≥ 5.4 (Ubuntu 22.04+). Вне расписания правило не матчится
+  — трафик падает на следующие правила/default drop.
+
+### 2.4g LDAP / Active Directory (Windows Server)
 - Модуль `fw/ldap.py` на опциональном `ldap3` (чистый Python): simple-bind
   двумя способами — прямой UPN (`user@domain`) или сервисная учётка
   (search + bind под DN пользователя).
@@ -232,9 +251,9 @@ DSR/анти-DoS на потоке >500 тыс. пакетов/с)
   из management-зон; смена пароля по умолчанию обязательна.
 
 ## 5. Roadmap (не в MVP)
-- GeoIP/ASN-блокировки, DPI-контент-фильтрация DNS (dnsmasq+blocklists)
+- ASN-блокировки, DPI-контроль приложений (nDPI)
 - DHCP-сервер и VLAN-интерфейсы из GUI, HA-пара (VRRP)
 - OpenVPN/IPsec как второй тип туннеля, RADIUS-аутентификация
 - Отчёты/алерты (email/Telegram), интеграция с внешним Threat-интеллектом
 - SD-WAN lite: SLA-профили (latency/jitter/loss), PBR, балансировка каналов
-- Правила по расписанию, объекты/алиасы, Suricata IPS, 2FA (TOTP)
+- Объекты/алиасы, Suricata IPS, 2FA (TOTP), страница диагностики
