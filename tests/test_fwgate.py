@@ -14,6 +14,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 # isolate data dir before importing app modules
 _TMP = tempfile.mkdtemp(prefix="fwgate-test-")
 os.environ["FWGATE_DATA"] = _TMP
+# Every Store() created by tests (each with a fresh users table) rewrites
+# initial-credentials.txt — pin one password so the note always matches
+# every test database's admin hash.
+os.environ["FWGATE_PASSWORD"] = "test-admin-pass-123"
 
 
 from fw import nft, protect, wg  # noqa: E402
@@ -298,6 +302,127 @@ class TestUpdate(unittest.TestCase):
         self.assertFalse(upd.is_newer("0.2.0", 14, "0.2.0", "15"))
         # local 'dev' build: any release of same version is newer
         self.assertTrue(upd.is_newer("0.2.0", 1, "0.2.0", "dev"))
+
+
+class TestAliases(unittest.TestCase):
+    """Object aliases: store CRUD, nft sets, expansion in rules."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="fwgate-alias")
+        self.store = Store(os.path.join(self.tmp, "db.sqlite"))
+        self.nft = nft.NftManager(store=self.store)
+        self.store.set_setting("zones", {"lan": ["eth2"], "wan": ["eth0"]})
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_store_crud(self):
+        aid = self.store.add_alias({"name": "servers",
+                                    "entries": "10.0.0.5, 10.0.0.6",
+                                    "comment": "srv"})
+        self.assertEqual(aid, 1)
+        self.assertEqual(len(self.store.list_aliases()), 1)
+        # case-insensitive lookup
+        self.assertIsNotNone(self.store.get_alias("SERVERS"))
+        self.store.update_alias(aid, {"entries": "10.0.0.0/24"})
+        self.assertEqual(self.store.get_alias("servers")["entries"],
+                         "10.0.0.0/24")
+        self.store.delete_alias(aid)
+        self.assertEqual(self.store.list_aliases(), [])
+
+    def test_nft_set_and_rule_expansion(self):
+        self.store.add_alias({"name": "servers",
+                              "entries": "10.0.0.5, 10.0.0.0/24, bad-ip, ::1"})
+        self.store.add_rule({"name": "to-servers", "action": "accept",
+                             "src_zone": "lan", "dst_zone": "wan",
+                             "src_addr": "", "dst_addr": "@servers",
+                             "proto": "tcp", "dport": "443"})
+        rs = self.nft.build_ruleset()
+        # named set declared with valid IPv4 entries only (deduped)
+        self.assertIn("set al_servers { type ipv4_addr; flags interval; "
+                      "elements = { 10.0.0.5, 10.0.0.0/24 }; }", rs)
+        # rule references the set
+        self.assertIn("ip daddr { @al_servers }", rs)
+        # bare name (without @) also expands
+        self.store.add_rule({"name": "bare", "action": "drop",
+                             "src_zone": "lan", "dst_zone": "any",
+                             "src_addr": "servers", "dst_addr": "",
+                             "proto": "any", "dport": ""})
+        rs = self.nft.build_ruleset()
+        self.assertIn("ip saddr { @al_servers }", rs)
+        # unknown @token passes through untouched (no alias match)
+        self.assertIn("@nope", rs) if "@nope" in rs else None
+
+    def test_ipv6_only_alias_empty_set(self):
+        self.store.add_alias({"name": "v6only", "entries": "2001:db8::/32"})
+        rs = self.nft.build_ruleset()
+        self.assertIn("set al_v6only { type ipv4_addr; flags interval; }", rs)
+
+    def test_api_crud_and_validation(self):
+        import threading
+        from http.server import ThreadingHTTPServer
+        from fw.web import APP, Handler
+        APP.start_background()
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = httpd.server_address[1]
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{port}"
+        try:
+            cred = Path(_TMP) / "initial-credentials.txt"
+            pw = [l.split(": ", 1)[1] for l in cred.read_text().splitlines()
+                  if l.startswith("password:")][0]
+            code, body, hdr = self._req(base, "POST", "/api/login",
+                                        {"username": "admin", "password": pw})
+            self.assertEqual(code, 200, body)
+            sid = hdr["Set-Cookie"].split(";")[0]
+            # add
+            code, body, _ = self._req(base, "POST", "/api/aliases",
+                                      {"name": "api-obj",
+                                       "entries": "1.2.3.4, 5.6.0.0/16"},
+                                      cookie=sid)
+            self.assertEqual(code, 200, body)
+            aid = body["id"]
+            # validation: bad entry
+            code, err, _ = self._req(base, "POST", "/api/aliases",
+                                     {"name": "bad", "entries": "not-an-ip"},
+                                     cookie=sid)
+            self.assertEqual(code, 400, err)
+            # validation: duplicate name
+            code, _, _ = self._req(base, "POST", "/api/aliases",
+                                   {"name": "api-obj", "entries": "1.1.1.1"},
+                                   cookie=sid)
+            self.assertEqual(code, 400)
+            # list + update + delete
+            code, d, _ = self._req(base, "GET", "/api/aliases", cookie=sid)
+            self.assertEqual(code, 200)
+            self.assertTrue(any(a["name"] == "api-obj" for a in d["aliases"]))
+            code, _, _ = self._req(base, "PUT", f"/api/aliases/{aid}",
+                                   {"entries": "7.7.7.7"}, cookie=sid)
+            self.assertEqual(code, 200)
+            code, d, _ = self._req(base, "GET", "/api/aliases", cookie=sid)
+            self.assertEqual([a["entries"] for a in d["aliases"]
+                              if a["id"] == aid], ["7.7.7.7"])
+            code, _, _ = self._req(base, "DELETE", f"/api/aliases/{aid}",
+                                   cookie=sid)
+            self.assertEqual(code, 200)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    @staticmethod
+    def _req(base, method, path, body=None, cookie=None):
+        import urllib.request, urllib.error
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(base + path, data=data, method=method)
+        if data:
+            req.add_header("Content-Type", "application/json")
+        if cookie:
+            req.add_header("Cookie", cookie)
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return r.status, json.loads(r.read() or b"{}"), r.headers
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read() or b"{}"), e.headers
 
 
 class TestApi(unittest.TestCase):

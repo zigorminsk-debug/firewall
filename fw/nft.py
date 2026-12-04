@@ -7,6 +7,7 @@ Works in two modes:
 from __future__ import annotations
 
 import ipaddress
+import re
 import shutil
 import subprocess
 import tempfile
@@ -75,11 +76,25 @@ class NftManager:
         return list(zones.get(zone, []) or [])
 
     @staticmethod
-    def _match_addr(var: str, addrs: str) -> str:
-        """'1.2.3.4, 10.0.0.0/8' -> 'ip saddr { 1.2.3.4, 10.0.0.0/8 }' or ''."""
-        parts = [p.strip() for p in (addrs or "").replace(";", ",").split(",") if p.strip()]
+    def _match_addr(var: str, addrs: str,
+                    aliases: Optional[dict] = None) -> str:
+        """'1.2.3.4, 10.0.0.0/8' -> 'ip saddr { 1.2.3.4, 10.0.0.0/8 }' or ''.
+
+        Tokens that are object aliases (`@name` or bare alias name) expand
+        to the alias's named nft set `@al_<name>`.
+        """
+        parts = [p.strip() for p in (addrs or "").replace(";", ",").split(",")
+                 if p.strip()]
         if not parts:
             return ""
+        if aliases:
+            low = {k.lower(): v for k, v in aliases.items()}
+            expanded = []
+            for p in parts:
+                tok = p[1:] if p.startswith("@") else p
+                sn = low.get(tok.lower())
+                expanded.append(f"@{sn}" if sn else p)
+            parts = expanded
         return f"{var} {{ {', '.join(parts)} }}"
 
     @staticmethod
@@ -132,6 +147,31 @@ class NftManager:
         g6 = ", ".join(geo_els["v6"])
         lines.append(f"  set {config.NFT_SET_GEOIP6} {{ type ipv6_addr; flags interval; "
                      + (f"elements = {{ {g6} }}; " if g6 else "") + "}")
+
+        # --- object aliases: named sets `al_<name>` (IPv4 entries) ---
+        alias_map: dict[str, str] = {}   # display name -> nft set name
+        used_sets: set[str] = set()
+        for a in st.list_aliases():
+            safe = re.sub(r"[^A-Za-z0-9_]", "_", a["name"]) or "obj"
+            sname = f"al_{safe}"
+            if sname in used_sets:
+                sname = f"al_{safe}_{a['id']}"
+            used_sets.add(sname)
+            alias_map[a["name"]] = sname
+            entries = [e.strip() for e in
+                       re.split(r"[,\s;\n]+", a["entries"] or "") if e.strip()]
+            valid = []
+            for e in entries:
+                try:
+                    net = ipaddress.IPv4Network(e, strict=False)
+                    valid.append(str(net.network_address)
+                                 if net.prefixlen == 32 else str(net))
+                except ValueError:
+                    continue  # IPv6/hostname ignored in v4 set
+            els = ", ".join(dict.fromkeys(valid))  # dedup, keep order
+            lines.append(
+                f"  set {sname} {{ type ipv4_addr; flags interval; "
+                + (f"elements = {{ {els} }}; " if els else "") + "}")
 
         # geoip rules for input/forward ('!=' for allow/WL mode)
         geo_ne = " != " if geo_mode == "allow" else " "
@@ -214,17 +254,17 @@ class NftManager:
                 parts.append("iifname { " + ", ".join(f'"{i}"' for i in ifs_in) + " }")
             if ifs_out:
                 parts.append("oifname { " + ", ".join(f'"{i}"' for i in ifs_out) + " }")
-            m = self._match_addr("ip saddr", r["src_addr"])
+            m = self._match_addr("ip saddr", r["src_addr"], alias_map)
             if m:
                 parts.append(m)
-            m = self._match_addr("ip daddr", r["dst_addr"])
+            m = self._match_addr("ip daddr", r["dst_addr"], alias_map)
             if m:
                 parts.append(m)
-            if r["proto"] != "any":
-                parts.append(r["proto"])
             dp = self._match_dport(r["proto"], r["dport"])
             if dp:
                 parts.append(dp)
+            elif r["proto"] != "any":
+                parts.append(r["proto"])
             sch = schedule_expr(r.get("schedule") or "")
             if sch:
                 parts.append(sch)
@@ -252,10 +292,10 @@ class NftManager:
                 if lan_ifs:
                     iname = ", ".join(f'"{i}"' for i in lan_ifs)
                     parts.append(f"iifname {{ {iname} }}")
-                m = self._match_addr("ip saddr", r["src_addr"])
+                m = self._match_addr("ip saddr", r["src_addr"], alias_map)
                 if m:
                     parts.append(m)
-                m = self._match_addr("ip daddr", r["dst_addr"])
+                m = self._match_addr("ip daddr", r["dst_addr"], alias_map)
                 if m:
                     parts.append(m)
                 dp = self._match_dport(r["proto"], r["dport"])
@@ -301,14 +341,14 @@ class NftManager:
                 ifs_in = self._zone_ifaces(r["src_zone"]) if r["src_zone"] != "any" else []
                 if ifs_in:
                     parts.append("iifname { " + ", ".join(f'"{i}"' for i in ifs_in) + " }")
-                m = self._match_addr("ip daddr", r["dst_addr"])
+                m = self._match_addr("ip daddr", r["dst_addr"], alias_map)
                 if m:
                     parts.append(m)
-                if r["proto"] != "any":
-                    parts.append(r["proto"])
                 dp = self._match_dport(r["proto"], r["dport"])
                 if dp:
                     parts.append(dp)
+                elif r["proto"] != "any":
+                    parts.append(r["proto"])
                 target = r["nat_addr"]
                 if r.get("nat_port"):
                     target += f":{r['nat_port']}"

@@ -214,8 +214,15 @@ function sparkline(rx, tx) {
 /* ===== rules ===== */
 async function renderRules(c) {
   const { rules, zones } = await api("GET", "/api/rules");
+  const { aliases } = await api("GET", "/api/aliases");
   const zoneOpts = (sel) => ["any", "wan", "lan", "vpn"]
     .map(z => `<option value="${z}" ${sel === z ? "selected" : ""}>${z === "any" ? "любая" : z}</option>`).join("");
+  const aliasRows = aliases.map(a => `<tr>
+    <td><b class="mono">@${esc(a.name)}</b></td>
+    <td class="mono" style="word-break:break-all">${esc(a.entries || "—")}</td>
+    <td class="muted">${esc(a.comment || "")}</td>
+    <td class="right"><button class="btn small danger" onclick="aliasDel(${a.id})">🗑</button></td>
+  </tr>`).join("");
   const rows = rules.map((r, i) => `<tr>
     <td class="muted right">${i + 1}</td>
     <td><b>${esc(r.name)}</b></td>
@@ -243,12 +250,42 @@ async function renderRules(c) {
     <span class="muted">Зоны: ${Object.entries(zones).map(([z, ifs]) => `<b>${z}</b>=[${ifs.join(", ") || "—"}]`).join(" · ")}</span>
     <button class="btn small" onclick="nav('settings')">настроить зоны</button>
   </div>
+  <div class="card" style="margin-bottom:16px">
+    <h3>🗂 Объекты (алиасы)</h3>
+    <div class="stat-sub" style="margin-bottom:8px">Группы адресов для правил:
+      в поле источника/назначения правила указывайте <span class="mono">@имя</span>
+      — подставятся все адреса группы. Изменения применяются с <b>✅ Применить</b>.</div>
+    <table><thead><tr><th>Имя</th><th>Адреса (IP/CIDR)</th><th>Комментарий</th><th></th></tr></thead>
+      <tbody>${aliasRows || `<tr><td colspan="4" class="empty">объектов нет</td></tr>`}</tbody></table>
+    <div class="form-grid" style="margin-top:10px">
+      <div class="field"><label>Имя</label><input id="al-name" placeholder="серверы"></div>
+      <div class="field" style="grid-column:span 2"><label>Адреса (IP/CIDR, через запятую или с новой строки)</label>
+        <textarea id="al-entries" rows="2" placeholder="10.0.0.5, 192.168.10.0/24"></textarea></div>
+      <div class="field"><label>Комментарий</label><input id="al-comment" placeholder="внутренние серверы"></div>
+      <div class="field" style="display:flex;align-items:flex-end">
+        <button class="btn primary" onclick="aliasAdd()">＋ Объект</button></div>
+    </div>
+  </div>
   <div class="card" style="padding:6px 10px">
     <table><thead><tr><th>#</th><th>Имя</th><th>Действие</th><th>Источник</th><th>Назначение</th>
       <th>Сервис</th><th>NAT</th><th>On</th><th></th></tr></thead>
       <tbody>${rows || `<tr><td colspan="9" class="empty">правил нет — создайте первое</td></tr>`}</tbody></table>
   </div>`;
 }
+window.aliasAdd = async function () {
+  const body = { name: $("#al-name").value.trim(), entries: $("#al-entries").value.trim(),
+                 comment: $("#al-comment").value.trim() };
+  if (!body.name) return toast("Укажите имя объекта", "err");
+  try {
+    await api("POST", "/api/aliases", body);
+    toast("Объект добавлен — ✅ Применить", "ok"); setDirty(true); render();
+  } catch (e) { toast(e.message, "err"); }
+};
+window.aliasDel = async function (id) {
+  if (!confirm("Удалить объект? Правила, ссылающиеся на него, перестанут матчиться.")) return;
+  try { await api("DELETE", `/api/aliases/${id}`); setDirty(true); render(); }
+  catch (e) { toast(e.message, "err"); }
+};
 
 window.editRule = function (r) {
   const isNew = !r;
@@ -259,8 +296,8 @@ window.editRule = function (r) {
     <div class="field full"><label>Имя</label><input id="f-name" value="${esc(r.name)}" placeholder="Например: HTTP наружу"></div>
     <div class="field"><label>Зона-источник</label><select id="f-src_zone">${zoneSel(r.src_zone)}</select></div>
     <div class="field"><label>Зона-назначение</label><select id="f-dst_zone">${zoneSel(r.dst_zone)}</select></div>
-    <div class="field"><label>Адрес источника (CIDR, через запятую)</label><input id="f-src_addr" value="${esc(r.src_addr)}" placeholder="пусто = любые"></div>
-    <div class="field"><label>Адрес назначения</label><input id="f-dst_addr" value="${esc(r.dst_addr)}"></div>
+    <div class="field"><label>Адрес источника (CIDR или @алиас)</label><input id="f-src_addr" value="${esc(r.src_addr)}" placeholder="пусто = любые · @серверы"></div>
+    <div class="field"><label>Адрес назначения (CIDR или @алиас)</label><input id="f-dst_addr" value="${esc(r.dst_addr)}" placeholder="пусто = любые · @сеть-офиса"></div>
     <div class="field"><label>Протокол</label><select id="f-proto">
       ${["tcp","udp","icmp","any"].map(p => `<option ${r.proto === p ? "selected" : ""}>${p}</option>`).join("")}</select></div>
     <div class="field"><label>Порты (напр. 80,443 или 1000-2000)</label><input id="f-dport" value="${esc(r.dport)}"></div>
@@ -1445,6 +1482,9 @@ async function renderGuide(c) {
         исходящий IP; <i>dnat</i> — порт-форвардинг: внешний адрес:порт → внутренний хост.</li>
       <li><b>Расписание:</b> в редакторе правила выберите «будни 9–18», «ночь 22–7»,
         «выходные» или свой интервал — правило сработает только в это время (часы сервера).</li>
+      <li><b>Алиасы:</b> карточка «Объекты» — группа адресов (например, «серверы» =
+        10.0.0.5, 192.168.10.0/24); в правилах пишите <span class="mono">@серверы</span>
+        вместо списка CIDR. Изменения — после <b>✅ Применить</b>.</li>
       <li>Default-политика — <b>drop</b>. Белый список (Защита) имеет приоритет над правилами.</li>
       <li>Не забудьте <b>✅ Применить</b> — изменения вступают в силу только после apply.</li>
     </ol>

@@ -116,6 +116,12 @@ CREATE TABLE IF NOT EXISTS pbr_rules (
   channel TEXT NOT NULL DEFAULT '',
   pos INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS aliases (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL UNIQUE,
+  entries TEXT NOT NULL DEFAULT '',
+  comment TEXT NOT NULL DEFAULT ''
+);
 """
 
 
@@ -451,6 +457,42 @@ class Store:
                 self.db.execute(
                     "INSERT OR IGNORE INTO content_domains(group_id,pattern) VALUES(?,?)",
                     (gid, d))
+            self.db.commit()
+
+    # ---------- object aliases (groups of IPs/CIDRs for rules) ----------
+    def list_aliases(self) -> list[dict]:
+        rows = self.db.execute(
+            "SELECT * FROM aliases ORDER BY name COLLATE NOCASE").fetchall()
+        return [dict(r) for r in rows]
+
+    def get_alias(self, name: str) -> dict | None:
+        row = self.db.execute(
+            "SELECT * FROM aliases WHERE name = ? COLLATE NOCASE",
+            (name,)).fetchone()
+        return dict(row) if row else None
+
+    def add_alias(self, data: dict) -> int:
+        with self._lock:
+            cur = self.db.execute(
+                "INSERT INTO aliases(name, entries, comment) VALUES(?,?,?)",
+                (data["name"], data.get("entries", ""),
+                 data.get("comment", "")))
+            self.db.commit()
+            return int(cur.lastrowid)
+
+    def update_alias(self, aid: int, data: dict) -> None:
+        cols = [c for c in ("name", "entries", "comment") if c in data]
+        if not cols:
+            return
+        with self._lock:
+            self.db.execute(
+                f"UPDATE aliases SET {','.join(c + '=?' for c in cols)} "
+                f"WHERE id=?", [data[c] for c in cols] + [aid])
+            self.db.commit()
+
+    def delete_alias(self, aid: int) -> None:
+        with self._lock:
+            self.db.execute("DELETE FROM aliases WHERE id=?", (aid,))
             self.db.commit()
 
     # ---------- PBR (policy-based routing) ----------

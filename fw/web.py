@@ -751,6 +751,81 @@ def api_failover_switch(h: Handler, m: re.Match, q: dict) -> None:
     h._json(APP.fo.status())
 
 
+# ----- object aliases (groups of IPs/CIDRs used in rules) -----
+def _clean_alias(body: dict, require_name: bool = True) -> dict:
+    import ipaddress
+    out = {}
+    if "name" in body or require_name:
+        name = str(body.get("name", "")).strip()
+        if require_name and not name:
+            raise ValueError("Имя обязательно")
+        if name:
+            if len(name) > 48:
+                raise ValueError("Имя ≤ 48 символов")
+            if any(c in name for c in "@,{}; \t"):
+                raise ValueError("Имя без пробелов, @, запятых и скобок")
+            out["name"] = name
+    if "entries" in body or require_name:
+        entries = str(body.get("entries", "")).strip()
+        tokens = [t for t in re.split(r"[,\s;\n]+", entries) if t]
+        for t in tokens:
+            try:
+                ipaddress.ip_network(t, strict=False)
+            except ValueError:
+                raise ValueError(f"Некорректный адрес: {t}") from None
+        out["entries"] = entries
+    if "comment" in body:
+        out["comment"] = str(body.get("comment", "")).strip()[:120]
+    return out
+
+
+@route("GET", r"/api/aliases")
+def api_aliases(h: Handler, m: re.Match, q: dict) -> None:
+    h._json({"aliases": APP.store.list_aliases()})
+
+
+@route("POST", r"/api/aliases")
+def api_alias_add(h: Handler, m: re.Match, q: dict) -> None:
+    try:
+        data = _clean_alias(h._body())
+    except ValueError as e:
+        return h._err(str(e))
+    if APP.store.get_alias(data["name"]):
+        return h._err("Алиас с таким именем уже есть")
+    aid = APP.store.add_alias(data)
+    APP.mark_dirty()
+    APP.store.event("system", f"Alias added: {data['name']}")
+    h._json({"ok": True, "id": aid, "dirty": APP.dirty})
+
+
+@route("PUT", r"/api/aliases/(?P<aid>\d+)")
+def api_alias_upd(h: Handler, m: re.Match, q: dict) -> None:
+    body = h._body()
+    try:
+        data = _clean_alias(body, require_name=False)
+    except ValueError as e:
+        return h._err(str(e))
+    if not data:
+        return h._err("Нет данных для обновления")
+    if "name" in data:
+        if not data["name"]:
+            return h._err("Имя обязательно")
+        existing = APP.store.get_alias(data["name"])
+        if existing and existing["id"] != int(m.group("aid")):
+            return h._err("Алиас с таким именем уже есть")
+    APP.store.update_alias(int(m.group("aid")), data)
+    APP.mark_dirty()
+    h._json({"ok": True})
+
+
+@route("DELETE", r"/api/aliases/(?P<aid>\d+)")
+def api_alias_del(h: Handler, m: re.Match, q: dict) -> None:
+    APP.store.delete_alias(int(m.group("aid")))
+    APP.mark_dirty()
+    APP.store.event("system", "Alias deleted")
+    h._json({"ok": True})
+
+
 # ----- PBR (SD-WAN policy routing) -----
 _PBR_FIELDS = ("name", "enabled", "src_addr", "dst_addr", "proto", "dport",
                "channel")
