@@ -1203,6 +1203,7 @@ window.applyAll = async function () {
 async function renderContent(c) {
   const d = await api("GET", "/api/content");
   const cfg = d.config || {};
+  const sec = cfg.security || {};
   const st = d.status || {};
   const stats = st.stats || {};
   const havePreset = new Set(d.groups.map(g => g.name));
@@ -1238,6 +1239,10 @@ async function renderContent(c) {
     <div class="card"><h3>Статистика</h3>
       <div class="stat-sub">Запросов: <b>${stats.queries || 0}</b></div>
       <div class="stat-sub">Заблокировано: <b>${stats.blocked || 0}</b></div>
+      <div class="stat-sub">DNS Security: <b>${stats.sec_blocked || 0}</b>
+        ${stats.sec_by_kind && Object.keys(stats.sec_by_kind).length
+          ? `<span class="badge muted">${Object.entries(stats.sec_by_kind)
+              .map(([k, v]) => k + ":" + v).join(" · ")}</span>` : ""}</div>
       <div class="stat-sub">Пропущено: <b>${stats.forwarded || 0}</b></div></div>
     <div class="card"><h3>DNS-редирект</h3>
       <label class="tgl" style="vertical-align:middle"><input type="checkbox" ${cfg.redirect !== false ? "checked" : ""}
@@ -1268,6 +1273,34 @@ async function renderContent(c) {
       <button class="btn small" onclick="cfSaveNet()">Сохранить DNS</button>
     </div>
   </div>
+  <div class="card" style="margin-bottom:16px">
+    <h3>🛡 DNS Security (DGA / туннели / новые домены)</h3>
+    <div class="stat-sub" style="margin-bottom:8px">Эвристики поверх DNS-фильтра:
+      <b>DGA</b> — сгенерированные malware-имена (энтропия/гласные),
+      <b>туннель</b> — длинные/многочисленные метки (выхлоп данных через DNS),
+      <b>NRD</b> — домены из лента «новых регистраций» (URL текстового списка).
+      Действие: <b>block</b> — sinkhole, <b>log</b> — только журнал.</div>
+    <div class="form-grid">
+      <div class="field"><label>DNS Security</label>
+        <label class="tgl"><input id="ds-en" type="checkbox" ${(sec.enabled) ? "checked" : ""}><i></i></label></div>
+      <div class="field"><label>DGA-детект</label>
+        <label class="tgl"><input id="ds-dga" type="checkbox" ${sec.dga !== false ? "checked" : ""}><i></i></label></div>
+      <div class="field"><label>Детект туннелей</label>
+        <label class="tgl"><input id="ds-tun" type="checkbox" ${sec.tunnel !== false ? "checked" : ""}><i></i></label></div>
+      <div class="field"><label>NRD (новые домены)</label>
+        <label class="tgl"><input id="ds-nrd" type="checkbox" ${sec.nrd ? "checked" : ""}><i></i></label></div>
+      <div class="field"><label>Действие</label>
+        <select id="ds-act"><option value="block" ${(sec.action || "block") === "block" ? "selected" : ""}>block (sinkhole)</option>
+          <option value="log" ${sec.action === "log" ? "selected" : ""}>log (только журнал)</option></select></div>
+      <div class="field"><label>Лента NRD (URL, текст: домен в строке)</label>
+        <input id="ds-feed" value="${esc(sec.nrd_feed || "")}" placeholder="https://…/nrd.txt (пусто = off)"></div>
+      <div class="field" style="display:flex;align-items:flex-end">
+        <button class="btn primary" onclick="cfSecSave()">Сохранить Security</button></div>
+      <div class="field" style="display:flex;align-items:flex-end"><span class="stat-sub">
+        NRD в ленте: <b>${(st.nrd && st.nrd.count) || 0}</b>
+        ${(st.nrd && st.nrd.error) ? ` <span class="badge err">${esc(st.nrd.error)}</span>` : ""}</span></div>
+    </div>
+  </div>
   <div class="card" style="padding:6px 10px">
     <h3 style="padding:10px 8px 0">Последние блокировки</h3>
     <table><thead><tr><th>Время</th><th>Домен</th><th>Группа</th></tr></thead>
@@ -1280,6 +1313,19 @@ window.cfToggle = async function (on) {
 window.cfRedirect = async function (on) {
   try { await api("PUT", "/api/content", { redirect: on }); if (on) setDirty(true); toast("Сохранено", "ok"); }
   catch (e) { toast(e.message, "err"); }
+};
+window.cfSecSave = async function () {
+  try {
+    await api("PUT", "/api/content", { security: {
+      enabled: $("#ds-en").checked,
+      dga: $("#ds-dga").checked,
+      tunnel: $("#ds-tun").checked,
+      nrd: $("#ds-nrd").checked,
+      action: $("#ds-act").value,
+      nrd_feed: $("#ds-feed").value.trim(),
+    }});
+    toast("DNS Security сохранён", "ok"); render();
+  } catch (e) { toast(e.message, "err"); }
 };
 window.cfGuard = async function (on) {
   try { await api("PUT", "/api/content", { bypass_guard: on }); if (on) setDirty(true);
@@ -1594,6 +1640,11 @@ async function renderGuide(c) {
       <li>Проверить домен можно в карточке «Проверка домена». Включите
         <b>защиту от обхода (DoH/DoT)</b> — nft заблокирует LAN-доступ к порту 853 и
         известным DoH-резолверам, чтобы фильтр нельзя было обойти.</li>
+      <li><b>DNS Security:</b> карточка «🛡 DNS Security» — детект
+        <b>DGA</b>-доменов (сгенерированные имена малвари), <b>DNS-туннелей</b>
+        (выхлоп данных через длинные/энтеропичные поддомены) и <b>NRD</b>
+        (домены из вашей ленты новых регистраций, URL в карточке).
+        Действие <i>block</i> — синкхол, <i>log</i> — только журнал.</li>
     </ol>
   </div>
 

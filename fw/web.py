@@ -1065,6 +1065,24 @@ def api_content_put(h: Handler, m: re.Match, q: dict) -> None:
                                    if isinstance(body["upstream"], list)
                                    else str(body["upstream"]).split(","))]
         cfg["upstream"] = [u for u in ups if u] or ["1.1.1.1"]
+    if "security" in body:
+        sb = body["security"]
+        if not isinstance(sb, dict):
+            return h._err("security: ожидается объект")
+        sec = dict(old.get("security") or {})
+        for k in ("enabled", "dga", "tunnel", "nrd"):
+            if k in sb:
+                sec[k] = bool(sb[k])
+        if "action" in sb:
+            if sb["action"] not in ("block", "log"):
+                return h._err("action: block|log")
+            sec["action"] = sb["action"]
+        if "nrd_feed" in sb:
+            feed = str(sb["nrd_feed"]).strip()
+            if feed and not feed.startswith(("http://", "https://")):
+                return h._err("nrd_feed: нужен http(s)-URL")
+            sec["nrd_feed"] = feed[:500]
+        cfg["security"] = sec
     APP.store.set_setting("content", cfg)
     # (re)start or stop the DNS listener
     if cfg.get("enabled"):

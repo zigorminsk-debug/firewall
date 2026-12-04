@@ -425,6 +425,144 @@ class TestAliases(unittest.TestCase):
             return e.code, json.loads(e.read() or b"{}"), e.headers
 
 
+class TestDnsSec(unittest.TestCase):
+    """DNS Security: DGA / tunnel / NRD heuristics + proxy integration."""
+
+    @staticmethod
+    def q(name: str, qtype: int = 1) -> bytes:
+        """Handcrafted DNS query wire bytes."""
+        head = bytes.fromhex("abcd01000001000000000000")
+        qn = b"".join(bytes([len(l)]) + l.encode() for l in name.split(".")) + b"\x00"
+        return head + qn + bytes([0, qtype, 0, 1])
+
+    def test_dga_heuristics(self):
+        from fw import dnssec
+        # machine-generated: no vowels, high entropy
+        self.assertIsNotNone(dnssec.check_dga("xqzmpvkfleaqntkq.ru"))
+        # digit soup
+        self.assertIsNotNone(dnssec.check_dga("k3j9x2m1q7z.com"))
+        # normal domains must pass
+        for ok in ("google.com", "facebook.com", "yandex.ru",
+                   "github.com", "telegram.org", "example.com"):
+            self.assertIsNone(dnssec.check_dga(ok), ok)
+        # short labels never flagged
+        self.assertIsNone(dnssec.check_dga("abc.ru"))
+
+    def test_tunnel_heuristics(self):
+        from fw import dnssec
+        long_label = "a" * 56 + ".com"
+        self.assertIsNotNone(dnssec.check_tunnel(long_label))
+        many = ".".join(["sub%d" % i for i in range(9)]) + ".com"
+        self.assertIsNotNone(dnssec.check_tunnel(many))
+        # two high-entropy base64-ish sublabels
+        tun = ("QmFzZTY0cGF5bG9hZGRhdGF2ZXJ5bG9uZw2x2"
+               ".QmFzZTY0cGF5bG9hZGRhdGF2ZXJ5bG9uZz09.example.com")
+        self.assertIsNotNone(dnssec.check_tunnel(tun))
+        # long name + TXT
+        self.assertIsNotNone(dnssec.check_tunnel(
+            "some-quite-long-subdomain-name-for-data-transfer-x.example.com",
+            qtype=16))
+        # normal names pass
+        for ok in ("mail.google.com", "a.b.c.example.com"):
+            self.assertIsNone(dnssec.check_tunnel(ok), ok)
+
+    def test_nrd_cache(self):
+        from fw import dnssec
+        cache = dnssec.NrdCache(fetcher=lambda url: "newdomain123.ru\n"
+                                 "# comment\nother-site.com,95\n")
+        self.assertTrue(cache.refresh("http://feed.test/nrd.txt"))
+        self.assertEqual(cache.count, 2)
+        self.assertIsNotNone(cache.check("www.newdomain123.ru"))
+        self.assertIsNotNone(cache.check("other-site.com"))
+        self.assertIsNone(cache.check("google.com"))
+        # empty url clears
+        self.assertTrue(cache.refresh(""))
+        self.assertIsNone(cache.check("newdomain123.ru"))
+        # fetch error keeps old data and records error
+        def bad(url):
+            raise OSError("no net")
+        c2 = dnssec.NrdCache(fetcher=lambda u: "a-b.ru")
+        c2.refresh("http://x")
+        c2._fetch = bad
+        self.assertFalse(c2.refresh("http://y", force=True))
+        self.assertTrue(c2.last_error)
+        self.assertEqual(c2.count, 1)  # old set retained
+
+    def test_proxy_block_and_log_modes(self):
+        from fw import content as content_mod
+        tmp = tempfile.mkdtemp(prefix="fwgate-ds")
+        try:
+            store = Store(os.path.join(tmp, "db.sqlite"))
+            cf = content_mod.ContentFilter(store)
+            # forwarded instead of hitting real upstream
+            cf._forward = lambda data: b"\x00\x01"
+            # --- block mode ---
+            store.set_setting("content", {"enabled": True,
+                                          "security": {"enabled": True,
+                                                       "dga": True,
+                                                       "tunnel": True,
+                                                       "nrd": False,
+                                                       "action": "block"}})
+            resp = cf.handle(self.q("xqzmpvkfleaqntkq.ru"))
+            self.assertNotEqual(resp, b"\x00\x01", "DGA must be sinkholed")
+            self.assertEqual(cf.stats["sec_blocked"], 1)
+            self.assertEqual(cf.stats["sec_by_kind"].get("DGA"), 1)
+            # second hit: no duplicate event, counter grows
+            cf.handle(self.q("xqzmpvkfleaqntkq.ru"))
+            self.assertEqual(cf.stats["sec_blocked"], 2)
+            events = [e["message"] for e in store.list_events(kind="content")]
+            self.assertEqual(len([e for e in events if "DGA" in e]), 1)
+            # clean domain forwarded
+            resp = cf.handle(self.q("mail.google.com"))
+            self.assertEqual(resp, b"\x00\x01")
+            self.assertEqual(cf.stats["forwarded"], 1)
+            # --- log mode: flagged but forwarded ---
+            store.set_setting("content", {"enabled": True,
+                                          "security": {"enabled": True,
+                                                       "dga": True,
+                                                       "tunnel": True,
+                                                       "nrd": False,
+                                                       "action": "log"}})
+            resp = cf.handle(self.q("xqzmpvkfleaqntkq.ru"))
+            self.assertEqual(resp, b"\x00\x01", "log mode must forward")
+            self.assertEqual(cf.stats["sec_blocked"], 3)
+            # --- disabled: no security accounting ---
+            store.set_setting("content", {"enabled": True,
+                                          "security": {"enabled": False}})
+            cf.handle(self.q("qzmpvkfleaqntkqxq.ru"))
+            self.assertEqual(cf.stats["sec_blocked"], 3)
+            st = cf.status()
+            self.assertIn("nrd", st)
+            self.assertIn("sec_blocked", st["stats"])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_nrd_in_proxy(self):
+        from fw import content as content_mod
+        from fw import dnssec as ds
+        tmp = tempfile.mkdtemp(prefix="fwgate-dsn")
+        try:
+            store = Store(os.path.join(tmp, "db.sqlite"))
+            cf = content_mod.ContentFilter(store)
+            cf._forward = lambda data: b"\x00\x01"
+            cf.nrd = ds.NrdCache(fetcher=lambda u: "fresh-bad.ru\n")
+            store.set_setting("content", {"enabled": True,
+                                          "security": {"enabled": True,
+                                                       "dga": False,
+                                                       "tunnel": False,
+                                                       "nrd": True,
+                                                       "nrd_feed":
+                                                           "http://feed/nrd.txt",
+                                                       "action": "block"}})
+            resp = cf.handle(self.q("login.fresh-bad.ru"))
+            self.assertNotEqual(resp, b"\x00\x01")
+            self.assertEqual(cf.stats["sec_by_kind"].get("NRD"), 1)
+            resp = cf.handle(self.q("fresh-bad.com"))  # другой домен
+            self.assertEqual(resp, b"\x00\x01")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 class TestApi(unittest.TestCase):
     """Smoke test over HTTP with sim-mode app."""
 

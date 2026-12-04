@@ -20,6 +20,8 @@ import time
 from collections import deque
 from typing import Optional
 
+from . import dnssec
+
 # Builtin category packs (seed lists — users extend them in the GUI)
 PRESETS: dict[str, dict] = {
     "ads": {"name": "Реклама", "domains": [
@@ -136,11 +138,14 @@ class ContentFilter:
         self.running = False
         self.port = 0
         self.stats = {"queries": 0, "blocked": 0, "forwarded": 0,
-                      "errors": 0, "by_group": {}}
+                      "errors": 0, "by_group": {},
+                      "sec_blocked": 0, "sec_by_kind": {}}
         self.recent: deque[dict] = deque(maxlen=self.RECENT_MAX)
         self._pat_cache: list[tuple[str, str]] = []  # (pattern, group_name)
         self._pat_ts = 0.0
         self._blocked_seen: set[tuple[str, str]] = set()
+        self.nrd = dnssec.NrdCache()
+        self._nrd_url_loaded = ""
 
     # ---------- config ----------
     def cfg(self) -> dict:
@@ -251,6 +256,30 @@ class ContentFilter:
                 except Exception:
                     pass
             return build_sinkhole(q)
+        # --- DNS Security: DGA / tunnel / NRD ---
+        sec_reason = self._sec_check(q)
+        if sec_reason:
+            kind = sec_reason.split(":", 1)[0]
+            with self._lock:
+                self.stats["sec_blocked"] += 1
+                self.stats["sec_by_kind"][kind] = \
+                    self.stats["sec_by_kind"].get(kind, 0) + 1
+                self.recent.appendleft({
+                    "ts": int(time.time()), "domain": q["qname"],
+                    "group": kind})
+                key = (q["qname"], kind)
+                first = key not in self._blocked_seen
+                if first:
+                    self._blocked_seen.add(key)
+            if first:
+                try:
+                    self.store.event("content", sec_reason + ": " + q["qname"])
+                except Exception:
+                    pass
+            if (self.cfg().get("security") or {}).get("action",
+                                                       "block") == "block":
+                return build_sinkhole(q)
+            # action=log — fall through to upstream
         resp = self._forward(data)
         if resp is None:
             with self._lock:
@@ -261,6 +290,33 @@ class ContentFilter:
         with self._lock:
             self.stats["forwarded"] += 1
         return resp
+
+    def _sec_check(self, q: dict) -> Optional[str]:
+        """Run enabled DNS Security checks; return reason or None."""
+        sec = self.cfg().get("security") or {}
+        if not sec.get("enabled"):
+            return None
+        qname = q["qname"]
+        if sec.get("dga", True):
+            r = dnssec.check_dga(qname)
+            if r:
+                return r
+        if sec.get("tunnel", True):
+            r = dnssec.check_tunnel(qname, q.get("qtype", 1))
+            if r:
+                return r
+        if sec.get("nrd"):
+            feed = str(sec.get("nrd_feed") or "").strip()
+            if feed != self._nrd_url_loaded:
+                self.nrd.refresh(feed, force=True)
+                self._nrd_url_loaded = feed
+            elif feed and time.time() - self.nrd._loaded_at > \
+                    dnssec.NrdCache.REFRESH_SEC:
+                self.nrd.refresh(feed)
+            r = self.nrd.check(qname)
+            if r:
+                return r
+        return None
 
     def _forward(self, data: bytes) -> Optional[bytes]:
         upstreams = self.cfg().get("upstream") or ["1.1.1.1", "8.8.8.8"]
@@ -348,4 +404,6 @@ class ContentFilter:
                 "stats": dict(self.stats),
                 "by_group": dict(self.stats["by_group"]),
                 "recent": list(self.recent),
+                "nrd": {"count": self.nrd.count,
+                        "error": self.nrd.last_error},
             }
