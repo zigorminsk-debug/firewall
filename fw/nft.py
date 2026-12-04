@@ -236,6 +236,37 @@ class NftManager:
         lines.append("    counter drop")
         lines.append("  }")
 
+        # --- PBR: mark LAN traffic so `ip rule fwmark` sends it via a channel ---
+        pbr_rules = st.list_pbr_rules()
+        fo_channels = (st.get_setting("failover") or {}).get("channels") or []
+        if any(r["enabled"] for r in pbr_rules) and fo_channels:
+            ch_ifaces = [c["iface"] for c in fo_channels]
+            lines.append("  chain pbr_mangle {")
+            lines.append("    type filter hook prerouting priority mangle; "
+                         "policy accept;")
+            for r in (x for x in pbr_rules if x["enabled"]):
+                if r["channel"] not in ch_ifaces:
+                    continue
+                mark = 100 + ch_ifaces.index(r["channel"])
+                parts = ["   "]
+                if lan_ifs:
+                    iname = ", ".join(f'"{i}"' for i in lan_ifs)
+                    parts.append(f"iifname {{ {iname} }}")
+                m = self._match_addr("ip saddr", r["src_addr"])
+                if m:
+                    parts.append(m)
+                m = self._match_addr("ip daddr", r["dst_addr"])
+                if m:
+                    parts.append(m)
+                dp = self._match_dport(r["proto"], r["dport"])
+                if dp:
+                    parts.append(dp)
+                elif r["proto"] != "any":
+                    parts.append(r["proto"])
+                parts.append(f"meta mark set {mark}")
+                lines.append(" ".join(parts))
+            lines.append("  }")
+
         # --- output: allow all local traffic (minus nothing) ---
         lines.append("  chain output {")
         lines.append("    type filter hook output priority 0; policy accept;")

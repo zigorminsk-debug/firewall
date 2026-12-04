@@ -107,6 +107,7 @@ class App:
                                ", ".join(prov["created"]) if prov["created"]
                                else ("ок" if not prov["errors"]
                                      else "; ".join(prov["errors"])[:200]))
+        results["pbr"] = self.fo.apply_pbr()
         with self._lock:
             self.dirty = False
         return results
@@ -748,6 +749,76 @@ def api_failover_switch(h: Handler, m: re.Match, q: dict) -> None:
     except Exception as e:  # noqa: BLE001
         return h._err(f"route error: {e}", 500)
     h._json(APP.fo.status())
+
+
+# ----- PBR (SD-WAN policy routing) -----
+_PBR_FIELDS = ("name", "enabled", "src_addr", "dst_addr", "proto", "dport",
+               "channel")
+
+
+def _clean_pbr(body: dict, require_name: bool = True) -> dict:
+    out = {}
+    for k in _PBR_FIELDS:
+        if k in body:
+            v = body[k]
+            if k == "enabled":
+                out[k] = 1 if v in (1, True, "1", "true") else 0
+            else:
+                out[k] = str(v).strip()
+    if require_name and not out.get("name"):
+        raise ValueError("Имя обязательно")
+    if out.get("proto", "any") not in ("any", "tcp", "udp", "icmp"):
+        raise ValueError("Протокол: any|tcp|udp|icmp")
+    dp = out.get("dport", "")
+    if dp and not re.match(r"^[\d,\-\s:]+$", dp):
+        raise ValueError("Порты: цифры, дефисы, запятые")
+    chans = {c["iface"] for c in
+             (APP.store.get_setting("failover") or {}).get("channels") or []}
+    if out.get("channel") and out["channel"] not in chans:
+        raise ValueError("Канал не найден в резервировании")
+    return out
+
+
+@route("GET", r"/api/failover/pbr")
+def api_pbr_list(h: Handler, m: re.Match, q: dict) -> None:
+    h._json({"rules": APP.store.list_pbr_rules(),
+             "channels": [c["iface"] for c in
+                          (APP.store.get_setting("failover") or {})
+                          .get("channels") or []]})
+
+
+@route("POST", r"/api/failover/pbr")
+def api_pbr_add(h: Handler, m: re.Match, q: dict) -> None:
+    try:
+        data = _clean_pbr(h._body())
+    except ValueError as e:
+        return h._err(str(e))
+    rid = APP.store.add_pbr_rule(data)
+    APP.mark_dirty()
+    APP.store.event("system", f"PBR rule added: {data['name']}")
+    h._json({"ok": True, "id": rid, "dirty": APP.dirty})
+
+
+@route("PUT", r"/api/failover/pbr/(?P<rid>\d+)")
+def api_pbr_upd(h: Handler, m: re.Match, q: dict) -> None:
+    body = h._body()
+    try:
+        data = _clean_pbr(body, require_name=bool(body.get("name")))
+    except ValueError as e:
+        return h._err(str(e))
+    if not data:
+        return h._err("Нет данных для обновления")
+    APP.store.update_pbr_rule(int(m.group("rid")), data)
+    APP.mark_dirty()
+    h._json({"ok": True})
+
+
+@route("DELETE", r"/api/failover/pbr/(?P<rid>\d+)")
+def api_pbr_del(h: Handler, m: re.Match, q: dict) -> None:
+    APP.store.delete_pbr_rule(int(m.group("rid")))
+    APP.mark_dirty()
+    APP.store.event("system", "PBR rule deleted")
+    h._json({"ok": True})
 
 
 # ----- GeoIP (country WL/BL) -----

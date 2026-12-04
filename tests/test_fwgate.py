@@ -462,6 +462,210 @@ class TestApi(unittest.TestCase):
         # reset geoip so later state is clean
         self._req("PUT", "/api/geoip", {"enabled": False, "countries": []},
                   cookie=sid)
+        # PBR: list / add / validate / toggle / delete
+        code, d, _ = self._req("GET", "/api/failover/pbr", cookie=sid)
+        self.assertEqual(code, 200, d)
+        self.assertIn("rules", d)
+        self.assertIn("eth0.100", d["channels"])
+        code, body, _ = self._req("POST", "/api/failover/pbr",
+                                  {"name": "api-pbr", "channel": "ppp1",
+                                   "proto": "udp", "dport": "500",
+                                   "src_addr": "192.168.1.0/24"},
+                                  cookie=sid)
+        self.assertEqual(code, 200, body)
+        rid = body["id"]
+        code, _, _ = self._req("POST", "/api/failover/pbr",
+                               {"name": "x", "channel": "missing"},
+                               cookie=sid)
+        self.assertEqual(code, 400)
+        code, _, _ = self._req("POST", "/api/failover/pbr",
+                               {"name": "x", "channel": "ppp1",
+                                "proto": "sctp"}, cookie=sid)
+        self.assertEqual(code, 400)
+        code, _, _ = self._req("PUT", f"/api/failover/pbr/{rid}",
+                               {"enabled": 0}, cookie=sid)
+        self.assertEqual(code, 200)
+        code, body, _ = self._req("POST", "/api/apply", {}, cookie=sid)
+        self.assertEqual(code, 200)
+        self.assertIn("pbr", body.get("results", {}))
+        code, rs, _ = self._req("GET", "/api/ruleset", cookie=sid)
+        # отключённое правило не даёт меток
+        self.assertNotIn("pbr_mangle", rs["ruleset"])
+        code, _, _ = self._req("DELETE", f"/api/failover/pbr/{rid}",
+                               cookie=sid)
+        self.assertEqual(code, 200)
+
+
+class TestSlaSwitch(unittest.TestCase):
+    """SD-WAN: нарушение SLA (latency/loss/jitter) переключает канал."""
+
+    def setUp(self):
+        from fw.failover import FailoverManager
+        self.tmp = tempfile.mkdtemp(prefix="fwgate-sla")
+        self.store = Store(os.path.join(self.tmp, "db.sqlite"))
+        self.fo = FailoverManager(self.store)
+
+    def tearDown(self):
+        self.fo.stop()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    @staticmethod
+    def good(iface, target):
+        return {"ok": True, "rtt": 23, "loss": 0, "jitter": 5}
+
+    @staticmethod
+    def bad(iface, target):
+        # пинг жив, но качество ужасное (latency 500 > 150)
+        return {"ok": True, "rtt": 500, "loss": 40, "jitter": 80}
+
+    @staticmethod
+    def down(iface, target):
+        return {"ok": False, "rtt": 0.0, "loss": 100.0, "jitter": 0.0}
+
+    def _start(self, sla):
+        self.fo.configure({"enabled": True, "interval": 300,
+                           "fail_threshold": 3, "recover_threshold": 2,
+                           "sla": sla,
+                           "channels": [
+                               {"name": "wan", "type": "iface",
+                                "iface": "eth0", "gateway": "1.1.1.1",
+                                "priority": 0},
+                               {"name": "res", "type": "iface",
+                                "iface": "eth1", "gateway": "2.2.2.2",
+                                "priority": 5}]})
+
+    def _probe_by_iface(self, table):
+        def prober(iface, target):
+            return table.get(iface, self.good(iface, target))
+        self.fo._prober = prober
+
+    def test_latency_violation_switches_and_failback(self):
+        self._start({"enabled": True, "checks": 2, "latency_ms": 150,
+                     "jitter_ms": 50, "loss_pct": 10})
+        # оба канала здоровы
+        self._probe_by_iface({})
+        self.fo.check_once()
+        st = {c["iface"]: c for c in self.fo.status()["channels"]}
+        self.assertTrue(st["eth0"]["sla_ok"])
+        self.assertEqual(st["eth0"]["sla_fails"], 0)
+        # eth0 нарушает SLA, eth1 здоров
+        self._probe_by_iface({"eth0": self.bad(0, 0)})
+        self.fo.check_once()
+        self.assertEqual(self.fo._cfg()["active"], "eth0",
+                         "1 violation < checks=2 → no switch yet")
+        self.fo.check_once()
+        self.assertEqual(self.fo._cfg()["active"], "eth1",
+                         "SLA violation must switch active channel")
+        st = {c["iface"]: c for c in self.fo.status()["channels"]}
+        self.assertFalse(st["eth0"]["sla_ok"])
+        self.assertIn("latency", st["eth0"]["sla_msg"])
+        # восстановление → failback
+        self._probe_by_iface({})
+        self.fo.check_once()
+        self.fo.check_once()
+        self.assertEqual(self.fo._cfg()["active"], "eth0",
+                         "failback expected after recovery")
+
+    def test_no_switch_without_healthy_backup(self):
+        self._start({"enabled": True, "checks": 1, "latency_ms": 150,
+                     "jitter_ms": 50, "loss_pct": 10})
+        # оба канала нарушают SLA → переключаться некуда
+        self.fo._prober = self.bad
+        self.fo.check_once()
+        self.assertEqual(self.fo._cfg()["active"], "eth0")
+
+    def test_loss_violation(self):
+        self._start({"enabled": True, "checks": 1, "latency_ms": 150,
+                     "jitter_ms": 50, "loss_pct": 10})
+        self._probe_by_iface({"eth0": self.bad(0, 0)})  # loss 40 > 10
+        self.fo.check_once()
+        self.assertEqual(self.fo._cfg()["active"], "eth1")
+
+    def test_sla_off_ping_only(self):
+        self._start({"enabled": False})
+        # ужасные метрики, но ping ok и SLA выключен → без переключений
+        self.fo._prober = self.bad
+        self.fo.check_once()
+        self.fo.check_once()
+        self.assertEqual(self.fo._cfg()["active"], "eth0")
+        # ping упал на eth0, eth1 здоров → классический failover
+        self._probe_by_iface({"eth0": self.down(0, 0)})
+        for _ in range(3):
+            self.fo.check_once()
+        self.assertEqual(self.fo._cfg()["active"], "eth1")
+
+    def test_status_has_metrics(self):
+        self._start({"enabled": True})
+        self._probe_by_iface({})
+        self.fo.check_once()
+        st = self.fo.status()
+        self.assertTrue(st["sla"]["enabled"])
+        ch = st["channels"][0]
+        self.assertEqual(ch["rtt"], 23)
+        self.assertEqual(ch["jitter"], 5)
+        self.assertEqual(ch["loss"], 0)
+        self.assertTrue(ch["sla_ok"])
+
+
+class TestPbr(unittest.TestCase):
+    """PBR: nft mangle-метки, таблицы каналов, CRUD."""
+
+    def setUp(self):
+        from fw.failover import FailoverManager
+        self.tmp = tempfile.mkdtemp(prefix="fwgate-pbr")
+        self.store = Store(os.path.join(self.tmp, "db.sqlite"))
+        self.fo = FailoverManager(self.store)
+        self.nft = nft.NftManager(store=self.store)
+        self.store.set_setting("zones", {"lan": ["eth2"]})
+        self.store.set_setting("failover", {"channels": [
+            {"name": "wan", "type": "iface", "iface": "eth0",
+             "gateway": "1.1.1.1", "priority": 0},
+            {"name": "res", "type": "iface", "iface": "eth1",
+             "gateway": "2.2.2.2", "priority": 5}]})
+
+    def tearDown(self):
+        self.fo.stop()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_nft_marks_for_pbr(self):
+        rid = self.store.add_pbr_rule({"name": "vpn-res", "enabled": 1,
+                                       "src_addr": "192.168.1.0/24",
+                                       "dst_addr": "10.8.0.0/24",
+                                       "proto": "udp", "dport": "500",
+                                       "channel": "eth1"})
+        self.assertEqual(rid, 1)
+        rs = self.nft.build_ruleset()
+        self.assertIn("chain pbr_mangle", rs)
+        self.assertIn('iifname { "eth2" }', rs)
+        self.assertIn("ip saddr { 192.168.1.0/24 }", rs)
+        self.assertIn("ip daddr { 10.8.0.0/24 }", rs)
+        self.assertIn("meta mark set 101", rs)   # 100 + idx(eth1)
+        self.assertNotIn("meta mark set 100", rs)
+        # выключенное правило — без цепочки
+        self.store.update_pbr_rule(rid, {"enabled": 0})
+        self.assertNotIn("chain pbr_mangle", self.nft.build_ruleset())
+
+    def test_pbr_table_ids_and_apply_sim(self):
+        self.assertEqual(self.fo.pbr_table("eth0"), 100)
+        self.assertEqual(self.fo.pbr_table("eth1"), 101)
+        self.assertEqual(self.fo.pbr_table("ethX"), 0)
+        self.store.add_pbr_rule({"name": "a", "enabled": 1,
+                                 "channel": "eth0", "proto": "any"})
+        ok, msg = self.fo.apply_pbr()
+        self.assertTrue(ok, msg)
+        self.assertIn("1 pbr rules", msg)
+
+    def test_store_crud(self):
+        rid = self.store.add_pbr_rule({"name": "a", "enabled": 1,
+                                       "channel": "eth0", "proto": "tcp"})
+        rid2 = self.store.add_pbr_rule({"name": "b", "enabled": 1,
+                                        "channel": "eth1", "proto": "any"})
+        self.assertEqual([r["name"] for r in self.store.list_pbr_rules()],
+                         ["a", "b"])
+        self.store.update_pbr_rule(rid, {"enabled": 0})
+        self.assertEqual(self.store.list_pbr_rules()[0]["enabled"], 0)
+        self.store.delete_pbr_rule(rid2)
+        self.assertEqual(len(self.store.list_pbr_rules()), 1)
 
 
 class TestFailoverVlanPppoe(unittest.TestCase):

@@ -29,10 +29,12 @@ def routing_available() -> bool:
 
 class FailoverManager:
     def __init__(self, store: Store, pinger: Optional[Callable[[str, str], bool]] = None,
-                 route_setter: Optional[Callable[[str, str], None]] = None) -> None:
+                 route_setter: Optional[Callable[[str, str], None]] = None,
+                 prober: Optional[Callable[[str, str], dict]] = None) -> None:
         self.store = store
         self.mode = "live" if routing_available() else "sim"
         self._pinger = pinger or self._ping
+        self._prober = prober
         self._route_setter = route_setter or self._set_default_route
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -59,6 +61,50 @@ class FailoverManager:
             self.last_error = str(e)
             return False
 
+    def _probe(self, iface: str, target: str) -> dict:
+        """One probe with metrics: {ok, rtt(ms), loss(%), jitter(ms)}.
+
+        Uses `ping -c 4`; mdev from the summary is a good jitter proxy
+        (mean deviation of RTT samples)."""
+        empty = {"ok": False, "rtt": 0.0, "loss": 100.0, "jitter": 0.0}
+        try:
+            res = subprocess.run(
+                ["ping", "-c", "4", "-W", "1", "-I", iface, target],
+                capture_output=True, text=True, timeout=10)
+        except Exception as e:  # noqa: BLE001
+            self.last_error = str(e)
+            return empty
+        out = (res.stdout or "") + (res.stderr or "")
+        loss = 100.0
+        m = re.search(r"(\d+(?:\.\d+)?)% packet loss", out)
+        if m:
+            loss = float(m.group(1))
+        rtt = jitter = 0.0
+        m = re.search(r"min/avg/max/mdev\s*=\s*[\d.]+/([\d.]+)/[\d.]+/([\d.]+)", out)
+        if m:
+            rtt, jitter = float(m.group(1)), float(m.group(2))
+        return {"ok": res.returncode == 0 and loss < 100.0,
+                "rtt": rtt, "loss": loss, "jitter": jitter}
+
+    def _probe_channel(self, iface: str, targets: list[str]) -> dict:
+        """Probe up to 2 targets -> aggregated metrics (worst-case)."""
+        if self._prober is not None:
+            probes = [self._prober(iface, t) for t in targets[:2]]
+        elif self._pinger is not self._ping:
+            # legacy injected bool pinger (tests / custom)
+            ok = all(self._pinger(iface, t) for t in targets[:2])
+            probes = [{"ok": ok, "rtt": 0.0,
+                       "loss": 0.0 if ok else 100.0, "jitter": 0.0}]
+        else:
+            probes = [self._probe(iface, t) for t in targets[:2]]
+        ok = all(p.get("ok") for p in probes)
+        return {
+            "ok": ok,
+            "rtt": max((p.get("rtt", 0.0) for p in probes), default=0.0),
+            "loss": max((p.get("loss", 0.0) for p in probes), default=100.0),
+            "jitter": max((p.get("jitter", 0.0) for p in probes), default=0.0),
+        }
+
     def _set_default_route(self, iface: str, gateway: str) -> None:
         if self.mode == "sim":
             # no root — record the intent as an event instead of touching routes
@@ -79,8 +125,25 @@ class FailoverManager:
     def _channel_state(self, iface: str) -> dict:
         if iface not in self.runtime:
             self.runtime[iface] = {"fails": 0, "successes": 0, "last_ok": 0.0,
-                                   "up": True, "reason": ""}
+                                   "up": True, "reason": "",
+                                   "rtt": 0.0, "loss": 0.0, "jitter": 0.0,
+                                   "sla_ok": True, "sla_msg": "", "sla_fails": 0}
         return self.runtime[iface]
+
+    @staticmethod
+    def _sla_violations(metrics: dict, sla: dict) -> list[str]:
+        """Return human-readable SLA violations for probe metrics."""
+        v = []
+        lat = float(sla.get("latency_ms") or 0)
+        if lat and metrics["rtt"] > lat:
+            v.append(f"latency {metrics['rtt']:.0f}ms > {lat}ms")
+        loss = float(sla.get("loss_pct") or 0)
+        if loss and metrics["loss"] > loss:
+            v.append(f"loss {metrics['loss']:.0f}% > {loss}%")
+        jit = float(sla.get("jitter_ms") or 0)
+        if jit and metrics["jitter"] > jit:
+            v.append(f"jitter {metrics['jitter']:.0f}ms > {jit}ms")
+        return v
 
     def check_once(self) -> dict:
         """One full check cycle. Returns status dict."""
@@ -95,12 +158,19 @@ class FailoverManager:
         fail_th = int(cfg.get("fail_threshold", 3))
         rec_th = int(cfg.get("recover_threshold", 3))
 
-        results: dict[str, bool] = {}
+        sla = cfg.get("sla") or {}
+        sla_on = bool(sla.get("enabled"))
+        sla_checks = max(1, int(sla.get("checks", 2)))
+
         for ch in channels:
             iface = ch["iface"]
             st = self._channel_state(iface)
-            ok = all(self._pinger(iface, t) for t in targets[:2])  # probe up to 2 targets
+            m = self._probe_channel(iface, targets)
+            ok = m["ok"]
             with self._lock:
+                st["rtt"] = round(m["rtt"], 1)
+                st["loss"] = round(m["loss"], 1)
+                st["jitter"] = round(m["jitter"], 1)
                 if ok:
                     st["fails"] = 0
                     st["successes"] += 1
@@ -112,52 +182,72 @@ class FailoverManager:
                     st["fails"] += 1
                     st["up"] = False
                     st["reason"] = f"ping failed ({st['fails']})"
-            results[iface] = ok
+                # --- SLA evaluation ---
+                if sla_on:
+                    if st["up"]:
+                        viols = self._sla_violations(m, sla)
+                        st["sla_ok"] = not viols
+                        st["sla_msg"] = "; ".join(viols)
+                        st["sla_fails"] = 0 if not viols else st["sla_fails"] + 1
+                    else:
+                        st["sla_ok"] = False
+                        st["sla_msg"] = st["reason"]
+                        st["sla_fails"] += 1
+                else:
+                    st["sla_ok"] = True
+                    st["sla_msg"] = ""
+                    st["sla_fails"] = 0
 
         with self._lock:
             active_st = self._channel_state(active)
-            # --- failover: active channel unhealthy ---
+            ordered = sorted(channels, key=lambda c: int(c.get("priority", 50)))
+
+            def _switch_to(backup: dict, reason: str) -> None:
+                try:
+                    self._route_setter(backup["iface"], backup.get("gateway", ""))
+                    cfg["active"] = backup["iface"]
+                    self._save(cfg)
+                    self.store.event("failover", reason, src_ip=backup["iface"])
+                    # reset counters so we don't flap back instantly
+                    self.runtime[backup["iface"]]["successes"] = 0
+                    self.runtime[backup["iface"]]["sla_fails"] = 0
+                except Exception as e:  # noqa: BLE001
+                    self.last_error = str(e)
+                    self.store.event("failover", f"Route switch failed: {e}")
+
+            # --- failover: active channel down (ping) ---
             if not active_st["up"] and active_st["fails"] >= fail_th:
-                # pick the best healthy channel by priority order
-                ordered = sorted(channels, key=lambda c: int(c.get("priority", 50)))
                 backup = next((c for c in ordered if c["iface"] != active
                                and self._channel_state(c["iface"])["up"]), None)
                 if backup:
-                    try:
-                        self._route_setter(backup["iface"], backup.get("gateway", ""))
-                        cfg["active"] = backup["iface"]
-                        self._save(cfg)
-                        self.store.event(
-                            "failover",
-                            f"FAILover: {active} → {backup['iface']} "
-                            f"({backup.get('name', '')}): {active_st['reason']}",
-                            src_ip=backup["iface"])
-                        # reset counters so we don't flap back instantly
-                        self.runtime[backup["iface"]]["successes"] = 0
-                    except Exception as e:  # noqa: BLE001
-                        self.last_error = str(e)
-                        self.store.event("failover", f"Route switch failed: {e}")
+                    _switch_to(
+                        backup,
+                        f"FAILover: {active} → {backup['iface']} "
+                        f"({backup.get('name', '')}): {active_st['reason']}")
+            # --- SD-WAN: active channel violates SLA for N checks ---
+            elif (sla_on and not active_st.get("sla_ok", True)
+                    and active_st.get("sla_fails", 0) >= sla_checks):
+                backup = next(
+                    (c for c in ordered if c["iface"] != active
+                     and self._channel_state(c["iface"]).get("sla_ok", True)
+                     and self._channel_state(c["iface"])["up"]), None)
+                if backup:
+                    _switch_to(
+                        backup,
+                        f"SLA: {active} → {backup['iface']} "
+                        f"({backup.get('name', '')}): {active_st['sla_msg']}")
             else:
                 # --- failback: higher-priority channel recovered ---
-                ordered = sorted(channels, key=lambda c: int(c.get("priority", 50)))
                 best = ordered[0] if ordered else None
                 if (best and best["iface"] != active and best.get("priority", 50) <
                         next((c.get("priority", 50) for c in channels if c["iface"] == active), 999)):
                     best_st = self._channel_state(best["iface"])
-                    if best_st["up"] and best_st["successes"] >= rec_th:
-                        try:
-                            self._route_setter(best["iface"], best.get("gateway", ""))
-                            cfg["active"] = best["iface"]
-                            self._save(cfg)
-                            self.store.event(
-                                "failover",
-                                f"FAILback: {active} → {best['iface']} "
-                                f"({best.get('name', '')}): primary recovered",
-                                src_ip=best["iface"])
-                            self.runtime[best["iface"]]["successes"] = 0
-                        except Exception as e:  # noqa: BLE001
-                            self.last_error = str(e)
-                            self.store.event("failover", f"Route switch failed: {e}")
+                    sla_ready = (not sla_on) or best_st.get("sla_ok", True)
+                    if best_st["up"] and sla_ready and best_st["successes"] >= rec_th:
+                        _switch_to(
+                            best,
+                            f"FAILback: {active} → {best['iface']} "
+                            f"({best.get('name', '')}): primary recovered")
         return self.status()
 
     # ---------- lifecycle ----------
@@ -253,6 +343,15 @@ class FailoverManager:
             patch["channels"] = channels
             if cfg.get("active") not in seen:
                 cfg["active"] = channels[0]["iface"] if channels else ""
+        if "sla" in patch:
+            s = patch["sla"] or {}
+            patch["sla"] = {
+                "enabled": bool(s.get("enabled")),
+                "latency_ms": max(10, int(s.get("latency_ms", 150))),
+                "loss_pct": min(100, max(1, int(s.get("loss_pct", 10)))),
+                "jitter_ms": max(1, int(s.get("jitter_ms", 50))),
+                "checks": max(1, int(s.get("checks", 2))),
+            }
         cfg.update({k: v for k, v in patch.items()})
         # normalize scalars
         for k in ("interval", "fail_threshold", "recover_threshold"):
@@ -369,6 +468,75 @@ class FailoverManager:
             safe = re.sub(r"[^A-Za-z0-9_-]", "_", ch["name"])
             self._run(["pkill", "-f", f"pppd.*fwgate-{safe}"])
 
+    # ---------- PBR (policy-based routing / SD-WAN) ----------
+    def pbr_table(self, iface: str) -> int:
+        """Stable routing-table id per channel: 100 + index in config."""
+        for i, c in enumerate(self._cfg().get("channels") or []):
+            if c["iface"] == iface:
+                return 100 + i
+        return 0
+
+    def apply_pbr(self) -> tuple[bool, str]:
+        """Install fwmark rules + per-channel tables for PBR.
+
+        Matched LAN traffic gets meta mark N (nft mangle chain) ->
+        `ip rule fwmark N lookup 100+N` -> default route of that channel.
+        Idempotent: our rules/tables (100..) are flushed and re-created.
+        """
+        cfg = self._cfg()
+        channels = list(cfg.get("channels") or [])
+        rules = [r for r in self.store.list_pbr_rules() if r["enabled"]]
+        if self.mode == "sim":
+            for r in rules:
+                tbl = self.pbr_table(r["channel"])
+                if tbl:
+                    self.store.event(
+                        "failover",
+                        f"[sim] pbr '{r['name']}' → {r['channel']} "
+                        f"(fwmark {tbl} table {tbl})")
+            return True, f"sim: {len(rules)} pbr rules"
+        msgs = []
+        try:
+            # flush our previous rules/tables (owned range 100..)
+            for tbl in range(100, 100 + max(len(channels), 1) + 8):
+                subprocess.run(["ip", "rule", "del", "fwmark", str(tbl),
+                                "lookup", str(tbl)],
+                               capture_output=True, timeout=5)
+                subprocess.run(["ip", "route", "flush", "table", str(tbl)],
+                               capture_output=True, timeout=5)
+            # default route of every channel into its table
+            for i, ch in enumerate(channels):
+                tbl = 100 + i
+                args = ["ip", "route", "replace", "default"]
+                if ch.get("gateway"):
+                    args += ["via", ch["gateway"]]
+                args += ["dev", ch["iface"], "table", str(tbl)]
+                res = subprocess.run(args, capture_output=True, text=True,
+                                     timeout=10)
+                if res.returncode != 0:
+                    msgs.append(f"{ch['iface']}: {res.stderr.strip()[:80]}")
+            # fwmark rules for PBR entries
+            for r in rules:
+                tbl = self.pbr_table(r["channel"])
+                if not tbl:
+                    msgs.append(f"{r['name']}: канал {r['channel']} не найден")
+                    continue
+                res = subprocess.run(
+                    ["ip", "rule", "add", "fwmark", str(tbl), "lookup",
+                     str(tbl), "priority", "1000"],
+                    capture_output=True, text=True, timeout=5)
+                if res.returncode != 0 and "File exists" not in (res.stderr or ""):
+                    msgs.append(f"{r['name']}: {res.stderr.strip()[:80]}")
+            ok = not msgs
+            self.store.event("failover",
+                             f"PBR applied: {len(rules)} rules"
+                             + ("" if ok else " (" + "; ".join(msgs) + ")"))
+            return ok, ", ".join(msgs) if msgs else f"{len(rules)} pbr rules"
+        except Exception as e:  # noqa: BLE001
+            self.last_error = str(e)
+            self.store.event("failover", f"PBR apply failed: {e}")
+            return False, str(e)
+
     def force_switch(self, iface: str) -> None:
         cfg = self._cfg()
         ch = next((c for c in cfg.get("channels", []) if c["iface"] == iface), None)
@@ -393,6 +561,12 @@ class FailoverManager:
                 "fails": st.get("fails", 0),
                 "successes": st.get("successes", 0),
                 "last_ok": st.get("last_ok", 0),
+                "rtt": st.get("rtt", 0.0),
+                "loss": st.get("loss", 0.0),
+                "jitter": st.get("jitter", 0.0),
+                "sla_ok": st.get("sla_ok", True),
+                "sla_msg": st.get("sla_msg", ""),
+                "sla_fails": st.get("sla_fails", 0),
                 "active": cfg.get("active") == ch["iface"],
             })
             channels.append(item)
@@ -404,6 +578,10 @@ class FailoverManager:
             "recover_threshold": cfg.get("recover_threshold", 3),
             "ping_targets": cfg.get("ping_targets", []),
             "active": cfg.get("active", ""),
+            "sla": cfg.get("sla") or {"enabled": False, "latency_ms": 150,
+                                      "loss_pct": 10, "jitter_ms": 50,
+                                      "checks": 2},
             "channels": channels,
+            "pbr": self.store.list_pbr_rules(),
             "last_error": self.last_error,
         }

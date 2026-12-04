@@ -779,6 +779,7 @@ window.saveIsp = async function () {
 /* ===== failover (provider redundancy) ===== */
 async function renderFailover(c) {
   const fo = await api("GET", "/api/failover");
+  const slaOn = fo.sla && fo.sla.enabled;
   const chRows = fo.channels.map((ch, i) => `<tr>
     <td><b>${esc(ch.name)}</b> ${ch.active ? '<span class="badge ok">ACTIVE</span>' : ""}</td>
     <td class="mono">${esc(ch.iface)}${ch.type && ch.type !== "iface"
@@ -787,11 +788,26 @@ async function renderFailover(c) {
     <td>${ch.priority}</td>
     <td>${ch.up === null || ch.up === undefined ? '<span class="badge muted">нет данных</span>'
       : ch.up ? '<span class="badge ok">OK</span>' : `<span class="badge err">DOWN (${ch.fails})</span>`}</td>
+    <td class="mono">${ch.rtt || ch.loss || ch.jitter
+      ? `${ch.rtt || 0}ms · ${ch.jitter || 0}ms · ${ch.loss || 0}%` : "—"}</td>
+    <td>${slaOn ? (ch.sla_ok ? '<span class="badge ok">SLA</span>'
+      : `<span class="badge err" title="${esc(ch.sla_msg || "")}">VIOLATED</span>`) : "—"}</td>
     <td>${ch.successes}</td>
     <td class="right"><div class="row-actions">
       ${ch.active ? "" : `<button class="btn small" onclick="foSwitch('${esc(ch.iface)}')">→ этот</button>`}
       <button class="btn small" onclick='editChannel(${JSON.stringify(ch)})'>✏️</button>
       <button class="btn small danger" onclick="delChannel('${esc(ch.iface)}')">🗑</button>
+    </div></td></tr>`).join("");
+  const pbrRows = (fo.pbr || []).map(r => `<tr>
+    <td><b>${esc(r.name)}</b> ${r.enabled ? "" : '<span class="badge muted">выкл</span>'}</td>
+    <td class="mono">${esc(r.src_addr || "*")}</td>
+    <td class="mono">${esc(r.dst_addr || "*")}</td>
+    <td class="mono">${esc(r.proto)}${r.dport ? ":" + esc(r.dport) : ""}</td>
+    <td class="mono">${esc(r.channel)}</td>
+    <td class="right"><div class="row-actions">
+      <label class="tgl"><input type="checkbox" ${r.enabled ? "checked" : ""}
+        onchange="pbrToggle(${r.id}, this.checked)"><i></i></label>
+      <button class="btn small danger" onclick="pbrDel(${r.id})">🗑</button>
     </div></td></tr>`).join("");
   c.innerHTML = `
   <div class="section-note">🔀 Резервирование каналов провайдера: основной WAN проверяется
@@ -838,12 +854,94 @@ async function renderFailover(c) {
         <li>Все переключения пишутся в журнал с типом <span class="pill nat">failover</span>.</li>
       </ol></div>
   </div>
+  <div class="grid c2" style="margin-bottom:16px">
+    <div class="card"><h3>⚖️ SLA / SD-WAN</h3>
+      <div class="stat-sub" style="margin-bottom:8px">Мониторинг качества канала
+        (latency / jitter / loss) и авто-переключение при нарушении SLA
+        — даже когда пинг ещё жив.</div>
+      <div class="form-grid">
+        <div class="field"><label>SLA включён</label>
+          <label class="tgl"><input id="sla-en" type="checkbox" ${slaOn ? "checked" : ""}><i></i></label></div>
+        <div class="field"><label>Проверок подряд до переключения</label>
+          <input id="sla-checks" type="number" min="1" value="${(fo.sla && fo.sla.checks) || 2}"></div>
+        <div class="field"><label>Latency, мс (макс.)</label>
+          <input id="sla-lat" type="number" min="10" value="${(fo.sla && fo.sla.latency_ms) || 150}"></div>
+        <div class="field"><label>Jitter, мс (макс.)</label>
+          <input id="sla-jit" type="number" min="1" value="${(fo.sla && fo.sla.jitter_ms) || 50}"></div>
+        <div class="field"><label>Потери, % (макс.)</label>
+          <input id="sla-loss" type="number" min="1" max="100" value="${(fo.sla && fo.sla.loss_pct) || 10}"></div>
+        <div class="field" style="display:flex;align-items:flex-end">
+          <button class="btn primary" onclick="slaSave()">Сохранить SLA</button></div>
+      </div>
+      <div class="stat-sub">Метрики в таблице каналов: <span class="mono">RTT · Jitter · Loss</span>.
+        Нарушение подряд ${((fo.sla && fo.sla.checks) || 2)}× → переключение с причиной в журнал.</div>
+    </div>
+    <div class="card"><h3>🧭 PBR — трафик через конкретный канал</h3>
+      <div class="stat-sub" style="margin-bottom:8px">Правила маршрутизации: выбранный
+        трафик (адреса/порты) идёт через указанный канал, минуя default-маршрут.
+        Работает вместе с SLA: помеченный трафик не переключается автоматически.</div>
+      <div class="form-grid">
+        <div class="field"><label>Имя</label><input id="pbr-name" placeholder="VPN через резерв"></div>
+        <div class="field"><label>Канал</label><select id="pbr-ch">
+          ${fo.channels.map(c => `<option value="${esc(c.iface)}">${esc(c.name)} (${esc(c.iface)})</option>`).join("")}
+        </select></div>
+        <div class="field"><label>Источник (CIDR)</label><input id="pbr-src" placeholder="192.168.1.0/24"></div>
+        <div class="field"><label>Назначение (CIDR)</label><input id="pbr-dst" placeholder="10.8.0.0/24"></div>
+        <div class="field"><label>Протокол</label>
+          <select id="pbr-proto">${["any","tcp","udp","icmp"].map(p => `<option>${p}</option>`).join("")}</select></div>
+        <div class="field"><label>Порты</label><input id="pbr-dport" placeholder="53 или 500-600"></div>
+        <div class="field" style="display:flex;align-items:flex-end">
+          <button class="btn primary" onclick="pbrAdd()">＋ Правило</button></div>
+      </div>
+      <table style="margin-top:6px"><thead><tr><th>Имя</th><th>Источник</th><th>Назначение</th>
+        <th>Сервис</th><th>Канал</th><th></th></tr></thead>
+        <tbody>${pbrRows || `<tr><td colspan="6" class="empty">правил нет</td></tr>`}</tbody></table>
+      <div class="stat-sub" style="margin-top:6px">Применяется кнопкой <b>✅ Применить</b>
+        (ip rule fwmark + mangle-цепочка nft).</div>
+    </div>
+  </div>
   <div class="card" style="padding:6px 10px">
     <h3 style="padding:10px 8px 0">Каналы провайдеров</h3>
     <table><thead><tr><th>Канал</th><th>Интерфейс</th><th>Шлюз</th><th>Приоритет</th>
-      <th>Состояние</th><th>Успехов</th><th></th></tr></thead>
-      <tbody>${chRows || `<tr><td colspan="7" class="empty">каналов нет — добавьте основной WAN и резервный</td></tr>`}</tbody></table></div>`;
+      <th>Состояние</th><th>RTT·Jit·Loss</th><th>SLA</th><th>Успехов</th><th></th></tr></thead>
+      <tbody>${chRows || `<tr><td colspan="9" class="empty">каналов нет — добавьте основной WAN и резервный</td></tr>`}</tbody></table></div>`;
 }
+window.slaSave = async function () {
+  try {
+    await api("PUT", "/api/failover", { sla: {
+      enabled: $("#sla-en").checked,
+      checks: parseInt($("#sla-checks").value, 10) || 2,
+      latency_ms: parseInt($("#sla-lat").value, 10) || 150,
+      jitter_ms: parseInt($("#sla-jit").value, 10) || 50,
+      loss_pct: parseInt($("#sla-loss").value, 10) || 10,
+    }});
+    toast("SLA сохранён", "ok"); render();
+  } catch (e) { toast(e.message, "err"); }
+};
+window.pbrAdd = async function () {
+  const body = {
+    name: $("#pbr-name").value.trim(),
+    channel: $("#pbr-ch").value,
+    src_addr: $("#pbr-src").value.trim(),
+    dst_addr: $("#pbr-dst").value.trim(),
+    proto: $("#pbr-proto").value,
+    dport: $("#pbr-dport").value.trim(),
+  };
+  if (!body.name) return toast("Укажите имя", "err");
+  try {
+    await api("POST", "/api/failover/pbr", body);
+    toast("Правило добавлено — ✅ Применить", "ok"); setDirty(true); render();
+  } catch (e) { toast(e.message, "err"); }
+};
+window.pbrToggle = async function (id, on) {
+  try { await api("PUT", `/api/failover/pbr/${id}`, { enabled: on ? 1 : 0 });
+        setDirty(true); } catch (e) { toast(e.message, "err"); render(); }
+};
+window.pbrDel = async function (id) {
+  if (!confirm("Удалить PBR-правило?")) return;
+  try { await api("DELETE", `/api/failover/pbr/${id}`); setDirty(true); render(); }
+  catch (e) { toast(e.message, "err"); }
+};
 window.foSave = async function () {
   try {
     await api("PUT", "/api/failover", {
@@ -1414,6 +1512,12 @@ async function renderGuide(c) {
         кабеля, но и «мёртвый» канал провайдера при link-up.</li>
       <li>При ${"«"}неудач подряд → переключение маршрута; когда основной снова отвечает
         → <b>авто-возврат</b>. Пороги и интервал — в карточке «Параметры мониторинга».</li>
+      <li><b>SLA / SD-WAN:</b> включите SLA и задайте пороги (latency/jitter/loss) —
+        качество измеряется каждым прогоном пинга; нарушение подряд N раз →
+        переключение, даже если пинг ещё жив. Статус SLA виден в таблице каналов.</li>
+      <li><b>PBR:</b> правило «трафик из сети X в сеть Y (порт Z) → через канал W» —
+        добавьте в карточке «PBR» и <b>примените</b>: трафик пойдёт через выбранный
+        канал, минуя общий маршрут.</li>
       <li>Ручное переключение — кнопка <b>→ этот</b> у канала.</li>
     </ol>
   </div>

@@ -88,6 +88,17 @@
   - `pppoe` — `{parent, user, _pw, iface: pppN}`: вторая PPPoE-сессия на том же
     порте (rp-pppoe допускает несколько сессий), peer-файл `/etc/ppp/peers/
     fwgate-*`, `nodefaultroute` — маршрутом владеет failover.
+- **SLA / SD-WAN lite** (`failover.sla`): `{enabled, latency_ms:150,
+  loss_pct:10, jitter_ms:50, checks:2}`. Каждый прогон `ping -c 4` измеряет
+  rtt (avg), loss% и jitter (mdev). Активный канал дольше `checks` прогонов
+  подряд нарушает SLA → переключение на канал, который SLA соблюдает;
+  возврат — только когда основной снова в норме. Метрики — в статусе канала
+  (`rtt/loss/jitter/sla_ok/sla_fails`).
+- **PBR** (policy-based routing): правила `{name, enabled, src_addr, dst_addr,
+  proto, dport, channel}` → nft mangle `prerouting` ставит `meta mark 100+N`
+  (N = индекс канала), `ip rule fwmark 100+N lookup 100+N` → default-маршрут
+  канала в таблице `100+N`. Таблицы/правила (100–199) принадлежат проекту и
+  пересоздаются при каждом apply. GUI: карточка «SLA / SD-WAN» + «PBR».
 - Мониторинг: пинг целей (1.1.1.1, 8.8.8.8…) **через интерфейс канала**
   (`ping -I <iface>`) — ловит не только физический обрыв, но и «мёртвый»
   канал при link-up (провайдер принимает пакеты, но трафик не идёт).

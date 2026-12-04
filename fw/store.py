@@ -105,6 +105,17 @@ CREATE TABLE IF NOT EXISTS content_domains (
   UNIQUE(group_id, pattern)
 );
 CREATE INDEX IF NOT EXISTS idx_content_domains_group ON content_domains(group_id);
+CREATE TABLE IF NOT EXISTS pbr_rules (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  src_addr TEXT NOT NULL DEFAULT '',
+  dst_addr TEXT NOT NULL DEFAULT '',
+  proto TEXT NOT NULL DEFAULT 'any',
+  dport TEXT NOT NULL DEFAULT '',
+  channel TEXT NOT NULL DEFAULT '',
+  pos INTEGER NOT NULL DEFAULT 0
+);
 """
 
 
@@ -440,6 +451,43 @@ class Store:
                 self.db.execute(
                     "INSERT OR IGNORE INTO content_domains(group_id,pattern) VALUES(?,?)",
                     (gid, d))
+            self.db.commit()
+
+    # ---------- PBR (policy-based routing) ----------
+    def list_pbr_rules(self) -> list[dict]:
+        rows = self.db.execute(
+            "SELECT * FROM pbr_rules ORDER BY pos, id").fetchall()
+        return [dict(r) for r in rows]
+
+    def add_pbr_rule(self, data: dict) -> int:
+        with self._lock:
+            pos = data.get("pos") or (
+                self.db.execute("SELECT COALESCE(MAX(pos),0)+1 p FROM pbr_rules")
+                .fetchone()["p"])
+            cols = [c for c in ("name", "enabled", "src_addr", "dst_addr",
+                                "proto", "dport", "channel")
+                    if c in data]
+            vals = [data[c] for c in cols] + [pos]
+            cur = self.db.execute(
+                f"INSERT INTO pbr_rules({','.join(cols)},pos) "
+                f"VALUES({','.join('?' * (len(cols) + 1))})", vals)
+            self.db.commit()
+            return int(cur.lastrowid)
+
+    def update_pbr_rule(self, rid: int, data: dict) -> None:
+        cols = [c for c in ("name", "enabled", "src_addr", "dst_addr",
+                            "proto", "dport", "channel") if c in data]
+        if not cols:
+            return
+        with self._lock:
+            self.db.execute(
+                f"UPDATE pbr_rules SET {','.join(c + '=?' for c in cols)} "
+                f"WHERE id=?", [data[c] for c in cols] + [rid])
+            self.db.commit()
+
+    def delete_pbr_rule(self, rid: int) -> None:
+        with self._lock:
+            self.db.execute("DELETE FROM pbr_rules WHERE id=?", (rid,))
             self.db.commit()
 
     # ---------- events / attempts ----------
